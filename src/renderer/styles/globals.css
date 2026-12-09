@@ -1,0 +1,268 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+
+  /* Core Spotify-inspired studio dark palette */
+  --bg-base: #09090b;
+  --bg-surface: #121215;
+  --bg-elevated: #18181c;
+  --bg-hover: #242429;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  /* Brand Accent */
+  --brand-emerald: #1db954;
+  --brand-emerald-bright: #1ed760;
+  --accent-color: #1db954;
+  accent-color: var(--accent-color);
+
+  /* Dynamic Ambient Glow (updated at runtime from album art) */
+  --ambient-r: 29;
+  --ambient-g: 185;
+  --ambient-b: 84;
+  --ambient-rgb: var(--ambient-r), var(--ambient-g), var(--ambient-b);
+
+  /* Scrollbar design tokens (>= 3:1 contrast against dark track) */
+  --scrollbar-thumb: #52525b;
+  --scrollbar-track: #121215;
+}
+
+html,
+body,
+#root {
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-base);
+  color: #f4f4f5;
+  font-family: 'Segoe UI Variable', 'Segoe UI', Inter, system-ui, -apple-system, sans-serif;
+}
+
+/* Electron Frameless Window Drag Regions */
+.app-drag {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Modern Scrollbar Styling with Legacy Fallback */
+.studio-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+@supports not (scrollbar-color: auto) {
+  .studio-scroll {
+    scrollbar-width: auto;
+  }
+
+  .studio-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .studio-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+
+  .studio-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Hide duplicate native WebKit search clear button where custom clear controls are provided */
+input[type='search']::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+/* Accessible High-Contrast Focus Indicators */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--brand-emerald-bright);
+  outline-offset: 2px;
+}
+
+/* Native Range Slider (Modern Web Guidance Standard) */
+input[type='range'].studio-slider {
+  --slider-track-size: 4px;
+  --slider-thumb-size: 12px;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: rgba(255, 255, 255, 0.22);
+  --slider-fill-color: #1db954;
+  --slider-thumb-color: #ffffff;
+  --slider-direction: to right;
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 0;
+  --slider-progress: calc(
+    ((var(--control-value) - var(--attr-min)) / max(0.0001, (var(--attr-max) - var(--attr-min)))) * 100%
+  );
+
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 100%;
+  block-size: 20px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].studio-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+  transition: block-size 120ms ease;
+}
+
+input[type='range'].studio-slider:hover::-webkit-slider-runnable-track,
+input[type='range'].studio-slider:focus-visible::-webkit-slider-runnable-track {
+  --slider-fill-color: #1ed760;
+  block-size: 5px;
+}
+
+input[type='range'].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 0;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+
+input[type='range'].studio-slider:hover::-webkit-slider-thumb,
+input[type='range'].studio-slider:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+input[type='range'].studio-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+input[type='range'].studio-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+input[type='range'].studio-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 0;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+/* Deferred Rendering for Large Below-the-Fold Album Cards */
+.album-card-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px auto 255px;
+}
+
+/* Ambient Glow Surfaces */
+.ambient-now-playing {
+  background:
+    radial-gradient(
+      ellipse 52% 145% at 16% 115%,
+      rgba(var(--ambient-rgb), 0.28) 0%,
+      rgba(var(--ambient-rgb), 0.1) 42%,
+      transparent 75%
+    ),
+    linear-gradient(180deg, rgba(18, 18, 22, 0.94) 0%, rgba(10, 10, 13, 0.98) 100%);
+  border-top: 1px solid rgba(var(--ambient-rgb), 0.22);
+  box-shadow: 0 -8px 36px -10px rgba(var(--ambient-rgb), 0.25);
+  transition:
+    background 700ms ease,
+    border-color 700ms ease,
+    box-shadow 700ms ease;
+}
+
+.ambient-hero-wash {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--ambient-rgb), 0.26) 0%,
+    rgba(var(--ambient-rgb), 0.08) 45%,
+    transparent 100%
+  );
+  transition: background 700ms ease;
+}
+
+/* Visually Hidden Utility for Screen Readers */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Native Modal Dialog Backdrop Reset for Slide-out Drawers */
+dialog.avr-drawer-dialog {
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  max-inline-size: none;
+  max-block-size: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  color: inherit;
+}
+
+dialog.avr-drawer-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(4px);
+}
+
+@keyframes slideInRight {
+  from {
+    transform: translateX(100%);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.animate-slide-in-right {
+  animation: slideInRight 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-slide-in-right,
+  .ambient-now-playing,
+  .ambient-hero-wash {
+    animation: none;
+    transition: none;
+  }
+}

@@ -4,16 +4,19 @@ import type {
   LmsArtist,
   LmsConfig,
   LmsFavorite,
+  LmsFolderItem,
   LmsGenre,
   LmsLibraryStats,
   LmsPlayer,
   LmsPlayerStatus,
   LmsPlaylist,
+  LmsRadioOrApp,
   LmsSearchResults,
   LmsTrack,
   PagedResult,
   PlaybackAction,
   PlaybackMode,
+  PlayerAudioPrefs,
   QueueCommand,
 } from '../../src/shared/types';
 import { normalizeMacAddress } from './wol';
@@ -159,6 +162,33 @@ function getArrayProp(obj: RawRecord, key: string): RawRecord[] {
 }
 
 /**
+ * Computes the optimal queue window start index for large LMS playlists (> windowSize)
+ * so the currently playing track plus generous "Up Next" lookahead are always visible.
+ */
+export function computeQueueWindowStart(
+  playlistCurIndex: number,
+  playlistTracks: number,
+  windowSize = 100,
+): number {
+  const safeSize = Math.max(1, Math.floor(windowSize));
+  const safeTotal = Math.max(0, Math.floor(playlistTracks));
+  const safeCur = Math.floor(playlistCurIndex);
+
+  if (safeTotal <= safeSize || safeCur < 0) {
+    return 0;
+  }
+
+  // Keep ~20 earlier tracks for context and ~80 upcoming tracks when possible
+  const leadContext = Math.min(20, Math.floor(safeSize * 0.2));
+  if (safeCur < safeSize - leadContext) {
+    return 0;
+  }
+
+  const maxStart = Math.max(0, safeTotal - safeSize);
+  return Math.min(maxStart, Math.max(0, safeCur - leadContext));
+}
+
+/**
  * Typed HTTP/HTTPS JSON-RPC client for Lyrion Music Server (`/jsonrpc.js`).
  */
 export class LmsJsonRpcClient {
@@ -167,6 +197,7 @@ export class LmsJsonRpcClient {
   private useHttps = false;
   private username = '';
   private password = '';
+  private useArtworkProxy = false;
   private readonly defaultTimeoutMs: number;
   private requestCounter = 0;
 
@@ -193,6 +224,46 @@ export class LmsJsonRpcClient {
     if (config.password !== undefined) {
       this.password = config.password;
     }
+  }
+
+  setUseArtworkProxy(enabled: boolean): void {
+    this.useArtworkProxy = enabled;
+  }
+
+  getArtworkRequestHeaders(targetUrl: string): Record<string, string> {
+    const headers: Record<string, string> = {};
+    const auth = this.getAuthHeader();
+    const baseUrl = this.getBaseUrl();
+    if (auth && baseUrl) {
+      try {
+        const targetOrigin = new URL(targetUrl).origin;
+        const lmsOrigin = new URL(baseUrl).origin;
+        if (targetOrigin === lmsOrigin) {
+          headers.Authorization = auth;
+        }
+      } catch {
+        // Ignore invalid URL
+      }
+    }
+    return headers;
+  }
+
+  private wrapArtworkUrl(directUrl: string | undefined): string | undefined {
+    if (!directUrl) return undefined;
+    if (!this.useArtworkProxy) return directUrl;
+    if (/^data:|^lms-art:/i.test(directUrl)) return directUrl;
+    const baseUrl = this.getBaseUrl();
+    if (!baseUrl) return directUrl;
+    try {
+      const targetOrigin = new URL(directUrl).origin;
+      const lmsOrigin = new URL(baseUrl).origin;
+      if (targetOrigin === lmsOrigin) {
+        return `lms-art://proxy?url=${encodeURIComponent(directUrl)}`;
+      }
+    } catch {
+      // Fall back to direct URL if unparseable
+    }
+    return directUrl;
   }
 
   getBaseUrl(): string {
@@ -290,7 +361,7 @@ export class LmsJsonRpcClient {
 
     // Always preserve external remote stream URLs and inline data URIs
     if (rawUrl && (/^https?:\/\//i.test(rawUrl) || /^data:/i.test(rawUrl))) {
-      return rawUrl;
+      return this.wrapArtworkUrl(rawUrl);
     }
 
     const baseUrl = this.getBaseUrl();
@@ -303,15 +374,15 @@ export class LmsJsonRpcClient {
       }
       const normalizedPath = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
       try {
-        return new URL(normalizedPath, `${baseUrl}/`).toString();
+        return this.wrapArtworkUrl(new URL(normalizedPath, `${baseUrl}/`).toString());
       } catch {
-        return `${baseUrl}${normalizedPath}`;
+        return this.wrapArtworkUrl(`${baseUrl}${normalizedPath}`);
       }
     }
 
     if (validId) {
       const path = `/music/${encodeURIComponent(validId)}/cover_${size}x${size}_o`;
-      return baseUrl ? `${baseUrl}${path}` : path;
+      return baseUrl ? this.wrapArtworkUrl(`${baseUrl}${path}`) : path;
     }
 
     if (rawUrl) {
@@ -320,9 +391,9 @@ export class LmsJsonRpcClient {
       }
       const normalizedPath = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
       try {
-        return new URL(normalizedPath, `${baseUrl}/`).toString();
+        return this.wrapArtworkUrl(new URL(normalizedPath, `${baseUrl}/`).toString());
       } catch {
-        return `${baseUrl}${normalizedPath}`;
+        return this.wrapArtworkUrl(`${baseUrl}${normalizedPath}`);
       }
     }
 
@@ -334,12 +405,22 @@ export class LmsJsonRpcClient {
    * target URL belongs to the configured LMS server.
    */
   async fetchArtworkDataUrl(url: string): Promise<string | null> {
-    const trimmed = url.trim();
+    let trimmed = url.trim();
     if (!trimmed) {
       return null;
     }
     if (/^data:/i.test(trimmed)) {
       return trimmed;
+    }
+    if (/^lms-art:\/\//i.test(trimmed)) {
+      try {
+        const unwrapped = new URL(trimmed).searchParams.get('url');
+        if (unwrapped) {
+          trimmed = unwrapped;
+        }
+      } catch {
+        return null;
+      }
     }
 
     const baseUrl = this.getBaseUrl();
@@ -538,14 +619,41 @@ export class LmsJsonRpcClient {
     const parsedCurIndex = hasCurIndex ? Math.floor(toNumber(res.playlist_cur_index, -1)) : -1;
     const playlistCurIndex = Number.isFinite(parsedCurIndex) ? parsedCurIndex : -1;
 
-    const rawQueue = getArrayProp(res, 'playlist_loop');
-    const queue: LmsTrack[] = rawQueue.map((item, idx) => this.parseTrack(item, idx));
+    let rawQueue = getArrayProp(res, 'playlist_loop');
+    let windowStart = 0;
+
+    // For large queues (> queueLimit), center the window around playlistCurIndex so Up Next is visible
+    if (playlistTracks > queueLimit && playlistCurIndex >= 0) {
+      const centeredStart = computeQueueWindowStart(playlistCurIndex, playlistTracks, queueLimit);
+      if (centeredStart > 0) {
+        try {
+          const centeredRes = await this.request<RawRecord>(
+            playerId,
+            ['status', centeredStart, queueLimit, TRACK_TAGS],
+            5000,
+          );
+          const centeredLoop = getArrayProp(centeredRes, 'playlist_loop');
+          if (centeredLoop.length > 0) {
+            rawQueue = centeredLoop;
+            windowStart = centeredStart;
+          }
+        } catch {
+          // Keep initial 0..queueLimit slice on failure
+        }
+      }
+    }
+
+    const queue: LmsTrack[] = rawQueue.map((item, idx) =>
+      this.parseTrack(item, windowStart + idx),
+    );
 
     let currentTrack: LmsTrack | null = null;
     if (playlistCurIndex >= 0) {
       currentTrack =
         queue.find((track) => track.playlistIndex === playlistCurIndex) ??
-        (playlistCurIndex < queue.length ? queue[playlistCurIndex] : null);
+        (playlistCurIndex - windowStart >= 0 && playlistCurIndex - windowStart < queue.length
+          ? queue[playlistCurIndex - windowStart]
+          : null);
     }
 
     // If the currently playing index is beyond the fetched queue window, fetch that single track
@@ -614,6 +722,8 @@ export class LmsJsonRpcClient {
     const time = Math.max(0, toNumber(res.time, 0));
     const duration = Math.max(0, toNumber(res.duration, currentTrack?.duration ?? 0));
     const rate = res.rate !== undefined ? toNumber(res.rate, 1) : mode === 'play' ? 1 : 0;
+    const rawSleep = toNumber(res.will_sleep_in, 0);
+    const sleepRemainingSec = rawSleep > 0 ? Math.round(rawSleep) : 0;
 
     return {
       playerId,
@@ -632,6 +742,7 @@ export class LmsJsonRpcClient {
       queue,
       syncedWith: Array.from(syncedSet),
       rate,
+      sleepRemainingSec,
       updatedAt: Date.now(),
     };
   }
@@ -698,16 +809,104 @@ export class LmsJsonRpcClient {
     await this.request(playerId, ['playlist', 'repeat', mode]);
   }
 
-  async syncPlayers(masterId: string, targetId: string): Promise<void> {
-    await this.request(masterId, ['sync', targetId]);
+  /**
+   * Adds `joiningPlayerId` into `leaderPlayerId`'s sync group so `leaderPlayerId`'s
+   * playback state and queue are preserved: `[leaderPlayerId, ['sync', joiningPlayerId]]`.
+   */
+  async syncPlayers(leaderPlayerId: string, joiningPlayerId: string): Promise<void> {
+    await this.request(leaderPlayerId, ['sync', joiningPlayerId]);
   }
 
-  async unsyncPlayer(playerId: string): Promise<void> {
-    await this.request(playerId, ['sync', '-']);
+  /**
+   * Removes `roomId` from its current sync group: `[roomId, ['sync', '-']]`.
+   */
+  async unsyncPlayer(roomId: string): Promise<void> {
+    await this.request(roomId, ['sync', '-']);
   }
 
   async renamePlayer(playerId: string, name: string): Promise<void> {
     await this.request(playerId, ['name', name]);
+  }
+
+  async triggerRescan(mode: 'rescan' | 'wipecache' = 'rescan'): Promise<void> {
+    await this.request('', [mode === 'wipecache' ? 'wipecache' : 'rescan']);
+  }
+
+  async setSleepTimer(playerId: string, seconds: number): Promise<void> {
+    const clamped = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+    await this.request(playerId, ['sleep', clamped]);
+  }
+
+  async getPlayerAudioPrefs(playerId: string): Promise<PlayerAudioPrefs> {
+    const readPref = async (key: string): Promise<unknown> => {
+      try {
+        const res = await this.request<RawRecord>(playerId, ['playerpref', key, '?'], 4000);
+        return res._p2;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const [tType, tDur, rgMode, syncVol, digVol] = await Promise.all([
+      readPref('transitionType'),
+      readPref('transitionDuration'),
+      readPref('replayGainMode'),
+      readPref('syncVolume'),
+      readPref('digitalVolumeControl'),
+    ]);
+
+    const parsedType = Math.max(0, Math.min(4, Math.floor(toNumber(tType, 0)))) as
+      | 0
+      | 1
+      | 2
+      | 3
+      | 4;
+    const parsedDur = Math.max(0, Math.min(30, Math.floor(toNumber(tDur, 10))));
+    const parsedRg = Math.max(0, Math.min(3, Math.floor(toNumber(rgMode, 0)))) as 0 | 1 | 2 | 3;
+
+    return {
+      transitionType: parsedType,
+      transitionDuration: parsedDur,
+      replayGainMode: parsedRg,
+      syncVolume: tType !== undefined || syncVol !== undefined ? toBoolean(syncVol ?? 0) : false,
+      digitalVolumeControl: digVol !== undefined ? toBoolean(digVol) : true,
+    };
+  }
+
+  async setPlayerAudioPrefs(
+    playerId: string,
+    patch: Partial<PlayerAudioPrefs>,
+  ): Promise<PlayerAudioPrefs> {
+    const ops: Promise<unknown>[] = [];
+    if (patch.transitionType !== undefined) {
+      const clamped = Math.max(0, Math.min(4, Math.floor(patch.transitionType)));
+      ops.push(this.request(playerId, ['playerpref', 'transitionType', clamped]));
+    }
+    if (patch.transitionDuration !== undefined) {
+      const clamped = Math.max(0, Math.min(30, Math.floor(patch.transitionDuration)));
+      ops.push(this.request(playerId, ['playerpref', 'transitionDuration', clamped]));
+    }
+    if (patch.replayGainMode !== undefined) {
+      const clamped = Math.max(0, Math.min(3, Math.floor(patch.replayGainMode)));
+      ops.push(this.request(playerId, ['playerpref', 'replayGainMode', clamped]));
+    }
+    if (patch.syncVolume !== undefined) {
+      ops.push(this.request(playerId, ['playerpref', 'syncVolume', patch.syncVolume ? 1 : 0]));
+    }
+    if (patch.digitalVolumeControl !== undefined) {
+      ops.push(
+        this.request(playerId, [
+          'playerpref',
+          'digitalVolumeControl',
+          patch.digitalVolumeControl ? 1 : 0,
+        ]),
+      );
+    }
+
+    if (ops.length > 0) {
+      await Promise.all(ops);
+    }
+    return this.getPlayerAudioPrefs(playerId);
   }
 
   // --------------------------------------------------------------------------
@@ -840,6 +1039,126 @@ export class LmsJsonRpcClient {
     });
   }
 
+  async getMusicFolder(folderId?: string): Promise<LmsFolderItem[]> {
+    const command: (string | number)[] = ['musicfolder', 0, 250, 'tags:u'];
+    if (folderId !== undefined && folderId !== '') {
+      command.push(`folder_id:${folderId}`);
+    }
+    const res = await this.request<RawRecord>('', command);
+    return getArrayProp(res, 'folder_loop').map((item) => {
+      const rawType = (toOptionalString(item.type) ?? '').toLowerCase();
+      const type: LmsFolderItem['type'] =
+        rawType === 'folder'
+          ? 'folder'
+          : rawType === 'track'
+            ? 'track'
+            : rawType === 'playlist'
+              ? 'playlist'
+              : 'unknown';
+      return {
+        id: String(item.id ?? ''),
+        name: toOptionalString(item.filename) ?? toOptionalString(item.title) ?? 'Item',
+        type,
+        url: toOptionalString(item.url),
+      };
+    });
+  }
+
+  async playFolderItem(
+    playerId: string,
+    item: LmsFolderItem,
+    cmd: QueueCommand = 'load',
+  ): Promise<void> {
+    if (item.type === 'folder') {
+      await this.request(playerId, ['playlistcontrol', `cmd:${cmd}`, `folder_id:${item.id}`]);
+      return;
+    }
+    if (item.type === 'track' && item.id) {
+      await this.request(playerId, ['playlistcontrol', `cmd:${cmd}`, `track_id:${item.id}`]);
+      return;
+    }
+    if (item.url) {
+      const playlistVerb = cmd === 'load' ? 'play' : cmd === 'insert' ? 'insert' : 'add';
+      await this.request(playerId, ['playlist', playlistVerb, item.url]);
+      return;
+    }
+    await this.request(playerId, ['playlistcontrol', `cmd:${cmd}`, `folder_id:${item.id}`]);
+  }
+
+  async getRadiosAndApps(): Promise<LmsRadioOrApp[]> {
+    const [radiosRes, appsRes] = await Promise.allSettled([
+      this.request<RawRecord>('', ['radios', 0, 50]),
+      this.request<RawRecord>('', ['apps', 0, 50]),
+    ]);
+
+    const items: LmsRadioOrApp[] = [];
+
+    if (radiosRes.status === 'fulfilled') {
+      const rows = getArrayProp(radiosRes.value, 'radioss_loop');
+      const fallback = rows.length > 0 ? rows : getArrayProp(radiosRes.value, 'radios_loop');
+      for (const row of fallback) {
+        const cmd = toOptionalString(row.cmd);
+        if (!cmd) continue;
+        const rawIcon = toOptionalString(row.icon);
+        items.push({
+          id: cmd,
+          name: toOptionalString(row.name) ?? cmd,
+          cmd,
+          icon: rawIcon ? this.buildArtworkUrl({ artworkUrl: rawIcon }) : undefined,
+          kind: 'radio',
+          hasItems: true,
+          isAudio: false,
+        });
+      }
+    }
+
+    if (appsRes.status === 'fulfilled') {
+      const rows = getArrayProp(appsRes.value, 'appss_loop');
+      const fallback = rows.length > 0 ? rows : getArrayProp(appsRes.value, 'apps_loop');
+      for (const row of fallback) {
+        const cmd = toOptionalString(row.cmd);
+        if (!cmd) continue;
+        const rawIcon = toOptionalString(row.icon);
+        items.push({
+          id: cmd,
+          name: toOptionalString(row.name) ?? cmd,
+          cmd,
+          icon: rawIcon ? this.buildArtworkUrl({ artworkUrl: rawIcon }) : undefined,
+          kind: 'app',
+          hasItems: true,
+          isAudio: false,
+        });
+      }
+    }
+
+    return items;
+  }
+
+  async getBrowseItems(cmd: string, itemId?: string): Promise<LmsRadioOrApp[]> {
+    const command: (string | number)[] = [cmd, 'items', 0, 120, 'want_url:1'];
+    if (itemId !== undefined && itemId !== '') {
+      command.push(`item_id:${itemId}`);
+    }
+    const res = await this.request<RawRecord>('', command);
+    return getArrayProp(res, 'loop_loop').map((item) => {
+      const rawImage = toOptionalString(item.image) ?? toOptionalString(item.icon);
+      return {
+        id: String(item.id ?? ''),
+        name: toOptionalString(item.name) ?? toOptionalString(item.title) ?? 'Item',
+        cmd,
+        icon: rawImage ? this.buildArtworkUrl({ artworkUrl: rawImage }) : undefined,
+        kind: 'radio',
+        hasItems: toBoolean(item.hasitems ?? 0),
+        isAudio: toBoolean(item.isaudio ?? 0) || toOptionalString(item.type) === 'audio',
+        url: toOptionalString(item.url),
+      };
+    });
+  }
+
+  async playBrowseItem(playerId: string, cmd: string, itemId: string): Promise<void> {
+    await this.request(playerId, [cmd, 'playlist', 'play', `item_id:${itemId}`]);
+  }
+
   async search(term: string, limit = 25): Promise<LmsSearchResults> {
     const trimmed = term.trim();
     if (!trimmed) {
@@ -890,6 +1209,18 @@ export class LmsJsonRpcClient {
     await this.request(playerId, ['playlistcontrol', `cmd:${cmd}`, `album_id:${albumId}`]);
   }
 
+  async playAlbumFromTrack(
+    playerId: string,
+    albumId: string,
+    trackIndex: number,
+  ): Promise<void> {
+    await this.request(playerId, ['playlistcontrol', 'cmd:load', `album_id:${albumId}`]);
+    const safeIdx = Math.max(0, Math.floor(trackIndex));
+    if (safeIdx > 0) {
+      await this.request(playerId, ['playlist', 'index', safeIdx]);
+    }
+  }
+
   async queueArtist(playerId: string, artistId: string, cmd: QueueCommand = 'load'): Promise<void> {
     await this.request(playerId, ['playlistcontrol', `cmd:${cmd}`, `artist_id:${artistId}`]);
   }
@@ -920,12 +1251,33 @@ export class LmsJsonRpcClient {
     ]);
   }
 
+  async getQueueSlice(playerId: string, start: number, limit = 100): Promise<LmsTrack[]> {
+    const safeStart = Math.max(0, Math.floor(start));
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const res = await this.request<RawRecord>(playerId, [
+      'status',
+      safeStart,
+      safeLimit,
+      TRACK_TAGS,
+    ]);
+    return getArrayProp(res, 'playlist_loop').map((item, idx) =>
+      this.parseTrack(item, safeStart + idx),
+    );
+  }
+
   async jumpToQueueIndex(playerId: string, index: number): Promise<void> {
     await this.request(playerId, ['playlist', 'index', Math.max(0, Math.floor(index))]);
   }
 
   async removeQueueIndex(playerId: string, index: number): Promise<void> {
     await this.request(playerId, ['playlist', 'delete', Math.max(0, Math.floor(index))]);
+  }
+
+  async moveQueueItem(playerId: string, fromIndex: number, toIndex: number): Promise<void> {
+    const from = Math.max(0, Math.floor(fromIndex));
+    const to = Math.max(0, Math.floor(toIndex));
+    if (from === to) return;
+    await this.request(playerId, ['playlist', 'move', from, to]);
   }
 
   async clearQueue(playerId: string): Promise<void> {

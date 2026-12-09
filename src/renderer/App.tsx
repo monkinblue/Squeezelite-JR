@@ -2,13 +2,20 @@ import React, { useEffect, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { useAmbientColor } from './hooks/useAmbientColor';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useMediaSession } from './hooks/useMediaSession';
 import { TitleBar } from './components/TitleBar';
+import { ReconnectBanner } from './components/ReconnectBanner';
 import { Sidebar } from './components/Sidebar';
 import { NowPlayingBar } from './components/NowPlayingBar';
+import { MiniPlayerView } from './components/MiniPlayerView';
 import { EmbeddedWebview } from './components/EmbeddedWebview';
 import { AvrDrawer } from './components/AvrDrawer';
 import { QueueDrawer } from './components/QueueDrawer';
+import { GroupRoomsDrawer } from './components/GroupRoomsDrawer';
 import { AlbumDetailModal } from './components/AlbumDetailModal';
+import { PlayerAudioPrefsModal } from './components/PlayerAudioPrefsModal';
+import { CommandPalette } from './components/CommandPalette';
+import { ContextMenuProvider } from './components/ContextMenu';
 import { ToastStack } from './components/ToastStack';
 import { LibraryView } from './views/LibraryView';
 import { PlaylistsView } from './views/PlaylistsView';
@@ -24,11 +31,14 @@ const VIEW_TITLES: Record<string, string> = {
 };
 
 const AppShell: React.FC = () => {
-  const { activeView, playerStatus, webviewSkin } = useApp();
+  const { activeView, playerStatus, webviewSkin, windowState } = useApp();
   const [webviewMounted, setWebviewMounted] = useState(false);
 
-  // Global keyboard shortcuts (F5, F10, F11, F12, Zoom, Space, Ctrl+M, Ctrl+Shift+A)
+  // Global keyboard shortcuts (F5, F10, F11, F12, Zoom, Space, Ctrl+K, Ctrl+M, Ctrl+Shift+M, Ctrl+Shift+A)
   useKeyboardShortcuts();
+
+  // Windows 11 Media Overlay (SMTC) via navigator.mediaSession
+  useMediaSession();
 
   // Dynamic ambient glow synced to current track artwork
   const currentTrack = playerStatus?.currentTrack ?? null;
@@ -59,6 +69,11 @@ const AppShell: React.FC = () => {
     }
   }, [activeView, webviewSkin, currentTrack, playerStatus?.mode]);
 
+  // Compact Always-on-Top Mini-Player Mode (420x112)
+  if (windowState.isMiniPlayer) {
+    return <MiniPlayerView />;
+  }
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[#09090b] text-zinc-100">
       <a href="#main-content" className="visually-hidden fixed top-2 left-2 z-50 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-black">
@@ -67,6 +82,9 @@ const AppShell: React.FC = () => {
 
       {/* Frameless Dark Windows TitleBar */}
       <TitleBar />
+
+      {/* Automatic LMS Reconnect + Wake-on-LAN Banner */}
+      <ReconnectBanner />
 
       {/* Center Workspace: Sidebar + Main Content */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -77,24 +95,28 @@ const AppShell: React.FC = () => {
           tabIndex={-1}
           className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0e0e11]"
         >
-          {/* Modern Spotify-Style Views */}
-          {activeView === 'library' && (
-            <div className="studio-scroll h-full w-full overflow-y-auto">
-              <LibraryView />
-            </div>
-          )}
+          {/* Keep LibraryView mounted so scroll position, filters & loaded pages survive tab switches */}
+          <div
+            className={
+              activeView === 'library'
+                ? 'h-full w-full overflow-hidden'
+                : 'hidden'
+            }
+          >
+            <LibraryView />
+          </div>
           {activeView === 'playlists' && (
             <div className="h-full w-full overflow-hidden">
               <PlaylistsView />
             </div>
           )}
           {activeView === 'rooms' && (
-            <div className="studio-scroll h-full w-full overflow-y-auto">
+            <div className="h-full w-full overflow-hidden">
               <RoomsView />
             </div>
           )}
           {activeView === 'settings' && (
-            <div className="studio-scroll h-full w-full overflow-y-auto">
+            <div className="h-full w-full overflow-hidden">
               <SettingsView />
             </div>
           )}
@@ -120,7 +142,10 @@ const AppShell: React.FC = () => {
       {/* Top-Layer Drawers & Modals */}
       <AvrDrawer />
       <QueueDrawer />
+      <GroupRoomsDrawer />
       <AlbumDetailModal />
+      <PlayerAudioPrefsModal />
+      <CommandPalette />
       <ToastStack />
     </div>
   );
@@ -129,7 +154,9 @@ const AppShell: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <AppProvider>
-      <AppShell />
+      <ContextMenuProvider>
+        <AppShell />
+      </ContextMenuProvider>
     </AppProvider>
   );
 };

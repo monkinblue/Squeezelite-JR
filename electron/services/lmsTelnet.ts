@@ -89,9 +89,17 @@ export class LmsTelnetClient extends EventEmitter {
   private shouldReconnect = false;
   private reconnectAttempt = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private skipLoginOnNextConnect = false;
+  private lastConnectAttemptAt = 0;
+  private receivedLineThisSession = false;
   private disposed = false;
 
   configure(options: Partial<LmsTelnetOptions>): void {
+    const credsChanged =
+      (options.username !== undefined && options.username !== this.username) ||
+      (options.password !== undefined && options.password !== this.password) ||
+      (options.host !== undefined && options.host.trim() !== this.host);
+
     if (options.host !== undefined) {
       this.host = options.host.trim();
     }
@@ -103,6 +111,9 @@ export class LmsTelnetClient extends EventEmitter {
     }
     if (options.password !== undefined) {
       this.password = options.password;
+    }
+    if (credsChanged) {
+      this.skipLoginOnNextConnect = false;
     }
   }
 
@@ -146,19 +157,47 @@ export class LmsTelnetClient extends EventEmitter {
   /**
    * Sends a single CLI command over a dedicated short-lived TCP socket so responses
    * never interleave with `listen 1` broadcast traffic on the persistent connection.
+   * Gracefully falls back to unauthenticated execution if local credentials exist
+   * while LMS CLI authentication is disabled server-side.
    */
-  sendCommand(rawCommand: string, timeoutMs = 4000): Promise<string> {
+  async sendCommand(rawCommand: string, timeoutMs = 4000): Promise<string> {
     const command = rawCommand.replace(/[\r\n]+/g, ' ').trim();
     if (!command) {
-      return Promise.reject(new Error('Telnet command must not be empty'));
+      throw new Error('Telnet command must not be empty');
     }
     if (!this.host) {
-      return Promise.reject(new Error('LMS Telnet host is not configured'));
+      throw new Error('LMS Telnet host is not configured');
     }
 
+    const useAuth =
+      Boolean(this.username && this.password) &&
+      !this.skipLoginOnNextConnect &&
+      !command.toLowerCase().startsWith('login ');
+
+    try {
+      return await this.executeOneShot(command, useAuth, timeoutMs);
+    } catch (err) {
+      if (useAuth) {
+        // Retry once without login in case LMS server does not have CLI auth enabled
+        try {
+          const fallbackResult = await this.executeOneShot(command, false, timeoutMs);
+          this.skipLoginOnNextConnect = true;
+          return fallbackResult;
+        } catch {
+          throw err;
+        }
+      }
+      throw err;
+    }
+  }
+
+  private executeOneShot(
+    command: string,
+    sendLoginFirst: boolean,
+    timeoutMs: number,
+  ): Promise<string> {
     const host = this.host;
     const port = this.port || DEFAULT_CLI_PORT;
-    const hasAuth = Boolean(this.username && this.password);
     const username = this.username;
     const password = this.password;
 
@@ -166,7 +205,7 @@ export class LmsTelnetClient extends EventEmitter {
       const sock = new net.Socket();
       let settled = false;
       let buffer = '';
-      let awaitingLoginEcho = hasAuth && !command.toLowerCase().startsWith('login ');
+      let awaitingLoginEcho = sendLoginFirst;
 
       const finish = (err: Error | null, result?: string) => {
         if (settled) {
@@ -221,8 +260,11 @@ export class LmsTelnetClient extends EventEmitter {
           }
           if (awaitingLoginEcho) {
             awaitingLoginEcho = false;
-            sock.write(`${command}\n`);
-            continue;
+            // Only treat as login echo if it starts with 'login'; otherwise return it directly
+            if (/^login\b/i.test(trimmed)) {
+              sock.write(`${command}\n`);
+              continue;
+            }
           }
           finish(null, trimmed);
           return;
@@ -239,7 +281,13 @@ export class LmsTelnetClient extends EventEmitter {
           if (leftover && !awaitingLoginEcho) {
             finish(null, leftover);
           } else {
-            finish(new Error('LMS Telnet connection closed before receiving a response'));
+            finish(
+              new Error(
+                awaitingLoginEcho
+                  ? 'LMS Telnet rejected login credentials or closed during authentication'
+                  : 'LMS Telnet connection closed before receiving a response',
+              ),
+            );
           }
         }
       });
@@ -273,8 +321,10 @@ export class LmsTelnetClient extends EventEmitter {
       this.connected = true;
       this.reconnectAttempt = 0;
       this.lineBuffer = '';
+      this.lastConnectAttemptAt = Date.now();
+      this.receivedLineThisSession = false;
 
-      if (this.username && this.password) {
+      if (this.username && this.password && !this.skipLoginOnNextConnect) {
         sock.write(
           `login ${encodeURIComponent(this.username)} ${encodeURIComponent(this.password)}\n`,
         );
@@ -294,6 +344,9 @@ export class LmsTelnetClient extends EventEmitter {
       this.lineBuffer = lines.pop() ?? '';
 
       for (const line of lines) {
+        if (line.trim()) {
+          this.receivedLineThisSession = true;
+        }
         this.handleIncomingLine(line);
       }
     });
@@ -313,6 +366,17 @@ export class LmsTelnetClient extends EventEmitter {
       }
 
       const wasConnected = this.connected;
+      const closedRapidlyAfterLogin =
+        wasConnected &&
+        Boolean(this.username && this.password) &&
+        !this.skipLoginOnNextConnect &&
+        !this.receivedLineThisSession &&
+        Date.now() - this.lastConnectAttemptAt < 1000;
+
+      if (closedRapidlyAfterLogin) {
+        this.skipLoginOnNextConnect = true;
+      }
+
       this.connected = false;
       this.socket = null;
       this.lineBuffer = '';

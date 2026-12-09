@@ -6,6 +6,7 @@ import {
   ListEnd,
   ListPlus,
   Loader2,
+  Mic2,
   Pause,
   Play,
   Plus,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { LmsTrack } from '@shared/types';
 import { useApp } from '../context/AppContext';
+import { useContextMenu } from './ContextMenu';
 
 function formatTrackDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
@@ -70,10 +72,13 @@ export function AlbumDetailModal(): React.JSX.Element {
     setSelectedAlbum,
     getAlbumTracks,
     queueAlbum,
+    playAlbumFromTrack,
     queueTrack,
+    navigateToArtist,
     playerStatus,
     playbackControl,
   } = useApp();
+  const { openContextMenu } = useContextMenu();
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const sheetRef = useRef<HTMLElement | null>(null);
@@ -487,6 +492,46 @@ export function AlbumDetailModal(): React.JSX.Element {
                             ) : null}
 
                             <tr
+                              onContextMenu={(e) => {
+                                const artistId = track.artistId || selectedAlbum.artistId;
+                                const artistName = track.artist || selectedAlbum.artist;
+                                openContextMenu(
+                                  e,
+                                  [
+                                    {
+                                      id: 'play-from-here',
+                                      label: 'Play Album from Here',
+                                      icon: <Play className="h-3.5 w-3.5 text-[#1ed760]" />,
+                                      onSelect: () =>
+                                        void playAlbumFromTrack(selectedAlbum.id, index),
+                                    },
+                                    {
+                                      id: 'play-next',
+                                      label: 'Play Next',
+                                      icon: <ListEnd className="h-3.5 w-3.5" />,
+                                      onSelect: () => void queueTrack(track.id, 'insert'),
+                                    },
+                                    {
+                                      id: 'add-queue',
+                                      label: 'Add to Queue',
+                                      icon: <Plus className="h-3.5 w-3.5" />,
+                                      onSelect: () => void queueTrack(track.id, 'add'),
+                                    },
+                                    ...(artistId
+                                      ? [
+                                          {
+                                            id: 'go-artist',
+                                            label: `Go to Artist (${artistName})`,
+                                            icon: <Mic2 className="h-3.5 w-3.5" />,
+                                            dividerBefore: true,
+                                            onSelect: () => navigateToArtist(artistId, artistName),
+                                          },
+                                        ]
+                                      : []),
+                                  ],
+                                  track.title,
+                                );
+                              }}
                               className={`group transition-colors ${
                                 isCurrent ? 'bg-[#1db954]/[0.08]' : 'hover:bg-[#18181c]'
                               }`}
@@ -505,10 +550,12 @@ export function AlbumDetailModal(): React.JSX.Element {
                                     onClick={() =>
                                       isCurrent
                                         ? void playbackControl('toggle')
-                                        : void queueTrack(track.id, 'load')
+                                        : void playAlbumFromTrack(selectedAlbum.id, index)
                                     }
                                     aria-label={
-                                      isPlayingRow ? `Pause ${track.title}` : `Play ${track.title}`
+                                      isPlayingRow
+                                        ? `Pause ${track.title}`
+                                        : `Play album starting at ${track.title}`
                                     }
                                     className="hidden h-7 w-7 items-center justify-center rounded-full bg-[#1db954] text-black transition hover:bg-[#1ed760] group-hover:inline-flex group-focus-within:inline-flex"
                                   >
@@ -554,9 +601,9 @@ export function AlbumDetailModal(): React.JSX.Element {
                                 <div className="inline-flex items-center justify-end gap-1 opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                                   <button
                                     type="button"
-                                    onClick={() => void queueTrack(track.id, 'load')}
-                                    title="Play track now"
-                                    aria-label={`Play ${track.title} now`}
+                                    onClick={() => void playAlbumFromTrack(selectedAlbum.id, index)}
+                                    title="Play album from this track"
+                                    aria-label={`Play album starting at ${track.title}`}
                                     className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-300 transition hover:bg-white/[0.1] hover:text-[#1ed760]"
                                   >
                                     <Play className="h-3.5 w-3.5" aria-hidden="true" />

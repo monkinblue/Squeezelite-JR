@@ -8,15 +8,18 @@ import {
   type LmsConfig,
   type LmsConnectionState,
   type LmsFavorite,
+  type LmsFolderItem,
   type LmsGenre,
   type LmsPlayer,
   type LmsPlayerStatus,
   type LmsPlaylist,
+  type LmsRadioOrApp,
   type LmsSearchResults,
   type LmsTrack,
   type PagedResult,
   type PlaybackAction,
   type PlaybackMode,
+  type PlayerAudioPrefs,
   type QueueCommand,
   type TelnetEventMessage,
   type WebviewSkin,
@@ -44,6 +47,16 @@ const POLL_STATUS_IDLE_MS = 5000;
 const POLL_PLAYERS_MS = 10000;
 const TELNET_DIRTY_DEBOUNCE_MS = 150;
 const MAX_CONSECUTIVE_POLL_FAILURES = 3;
+const INITIAL_RECONNECT_DELAY_MS = 3000;
+const MAX_RECONNECT_DELAY_MS = 30000;
+
+export function computeReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  return Math.min(
+    MAX_RECONNECT_DELAY_MS,
+    INITIAL_RECONNECT_DELAY_MS * Math.pow(2, safeAttempt - 1),
+  );
+}
 
 function buildTrackFingerprint(track: LmsTrack): string {
   return [track.id, track.title, track.artist, track.album].join('\u0000');
@@ -76,8 +89,11 @@ export class LmsManager extends EventEmitter {
   private playersPollTimer: NodeJS.Timeout | null = null;
   private dirtyDebounceTimer: NodeJS.Timeout | null = null;
   private playersDirtyDebounceTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
 
   private pollingActive = false;
+  private autoReconnectAllowed = false;
+  private reconnectAttempt = 0;
   private consecutivePollFailures = 0;
   private connectSeq = 0;
   private statusSeq = 0;
@@ -114,6 +130,9 @@ export class LmsManager extends EventEmitter {
       error: null,
       lastUpdated: Date.now(),
       libraryStats: null,
+      reconnecting: false,
+      reconnectAttempt: 0,
+      nextRetryAt: null,
     };
 
     this.wireTelnetEvents();
@@ -122,6 +141,14 @@ export class LmsManager extends EventEmitter {
   // --------------------------------------------------------------------------
   // Configuration & Lifecycle
   // --------------------------------------------------------------------------
+
+  setUseArtworkProxy(enabled: boolean): void {
+    this.rpc.setUseArtworkProxy(enabled);
+  }
+
+  getArtworkRequestHeaders(targetUrl: string): Record<string, string> {
+    return this.rpc.getArtworkRequestHeaders(targetUrl);
+  }
 
   setLocalPlayerMac(mac: string | null): void {
     this.localPlayerMac = mac ? normalizeMacAddress(mac) : null;
@@ -173,12 +200,16 @@ export class LmsManager extends EventEmitter {
     });
   }
 
-  async connect(overrideConfig?: Partial<LmsConfig>): Promise<LmsConnectionState> {
+  async connect(
+    overrideConfig?: Partial<LmsConfig>,
+    options?: { isAutoRetry?: boolean },
+  ): Promise<LmsConnectionState> {
     if (this.disposed) {
       return this.getConnectionState();
     }
 
     const seq = ++this.connectSeq;
+    this.clearReconnectTimer();
     this.stopPolling();
     this.telnet.disconnect();
 
@@ -186,10 +217,17 @@ export class LmsManager extends EventEmitter {
       this.configure(overrideConfig);
     }
 
+    if (!options?.isAutoRetry) {
+      this.reconnectAttempt = 0;
+    }
+
+    this.autoReconnectAllowed = Boolean(this.config.host.trim() || this.config.autoDiscover);
+
     if (!this.config.host.trim() && this.config.autoDiscover) {
       this.updateConnectionState({
         status: 'discovering',
         error: null,
+        reconnecting: Boolean(options?.isAutoRetry),
       });
 
       const found = await discoverLmsServers();
@@ -203,6 +241,7 @@ export class LmsManager extends EventEmitter {
           telnetConnected: false,
           error: 'No Lyrion Music Server found on the local network',
         });
+        this.scheduleReconnect();
         return this.getConnectionState();
       }
 
@@ -215,11 +254,15 @@ export class LmsManager extends EventEmitter {
     }
 
     if (!this.config.host.trim()) {
+      this.autoReconnectAllowed = false;
       this.updateConnectionState({
         status: 'disconnected',
         host: '',
         telnetConnected: false,
         error: 'No LMS server host configured',
+        reconnecting: false,
+        reconnectAttempt: 0,
+        nextRetryAt: null,
       });
       return this.getConnectionState();
     }
@@ -232,6 +275,7 @@ export class LmsManager extends EventEmitter {
       useHttps: this.config.useHttps,
       telnetConnected: false,
       error: null,
+      reconnecting: Boolean(options?.isAutoRetry),
     });
 
     try {
@@ -241,6 +285,8 @@ export class LmsManager extends EventEmitter {
       }
 
       this.consecutivePollFailures = 0;
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
       this.players = serverStatus.players;
       this.reconcileActivePlayer();
 
@@ -255,6 +301,9 @@ export class LmsManager extends EventEmitter {
         serverUuid: serverStatus.serverUuid,
         libraryStats: serverStatus.libraryStats,
         error: null,
+        reconnecting: false,
+        reconnectAttempt: 0,
+        nextRetryAt: null,
       });
 
       this.emit('playersChanged', this.getPlayers());
@@ -283,11 +332,15 @@ export class LmsManager extends EventEmitter {
         telnetConnected: false,
         error: getErrorMessage(err),
       });
+      this.scheduleReconnect();
       return this.getConnectionState();
     }
   }
 
   async disconnect(): Promise<void> {
+    this.autoReconnectAllowed = false;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
     this.connectSeq += 1;
     this.statusSeq += 1;
     this.stopPolling();
@@ -303,6 +356,9 @@ export class LmsManager extends EventEmitter {
       status: 'disconnected',
       telnetConnected: false,
       error: null,
+      reconnecting: false,
+      reconnectAttempt: 0,
+      nextRetryAt: null,
     });
 
     this.emit('playersChanged', []);
@@ -349,7 +405,13 @@ export class LmsManager extends EventEmitter {
       return null;
     }
     const targetSkin = skin ?? this.config.webviewSkin ?? 'material';
-    return targetSkin === 'classic' ? `${baseUrl}/` : `${baseUrl}/material/`;
+    if (targetSkin === 'classic') {
+      return `${baseUrl}/`;
+    }
+    const playerParam = this.activePlayerId
+      ? `?player=${encodeURIComponent(this.activePlayerId)}`
+      : '';
+    return `${baseUrl}/material/${playerParam}`;
   }
 
   getPlayers(): LmsPlayer[] {
@@ -561,19 +623,46 @@ export class LmsManager extends EventEmitter {
     await this.refreshAfterMutation(target);
   }
 
-  async syncPlayers(masterId: string, targetId: string): Promise<void> {
-    await this.rpc.syncPlayers(masterId, targetId);
+  async syncPlayers(leaderPlayerId: string, joiningPlayerId: string): Promise<void> {
+    await this.rpc.syncPlayers(leaderPlayerId, joiningPlayerId);
     await this.refreshAll();
   }
 
-  async unsyncPlayer(playerId: string): Promise<void> {
-    await this.rpc.unsyncPlayer(playerId);
+  async unsyncPlayer(roomId: string): Promise<void> {
+    await this.rpc.unsyncPlayer(roomId);
     await this.refreshAll();
   }
 
   async renamePlayer(playerId: string, name: string): Promise<void> {
     await this.rpc.renamePlayer(playerId, name);
     await this.refreshAll();
+  }
+
+  async triggerRescan(mode: 'rescan' | 'wipecache' = 'rescan'): Promise<void> {
+    await this.rpc.triggerRescan(mode);
+    // Refresh server status shortly so scanning progress appears immediately
+    setTimeout(() => {
+      void this.refreshAll();
+    }, 600);
+  }
+
+  async setSleepTimer(seconds: number, playerId?: string): Promise<void> {
+    const target = this.requirePlayerId(playerId);
+    await this.rpc.setSleepTimer(target, seconds);
+    await this.refreshAfterMutation(target);
+  }
+
+  async getPlayerAudioPrefs(playerId?: string): Promise<PlayerAudioPrefs> {
+    const target = this.requirePlayerId(playerId);
+    return this.rpc.getPlayerAudioPrefs(target);
+  }
+
+  async setPlayerAudioPrefs(
+    patch: Partial<PlayerAudioPrefs>,
+    playerId?: string,
+  ): Promise<PlayerAudioPrefs> {
+    const target = this.requirePlayerId(playerId);
+    return this.rpc.setPlayerAudioPrefs(target, patch);
   }
 
   // --------------------------------------------------------------------------
@@ -608,6 +697,34 @@ export class LmsManager extends EventEmitter {
     return this.rpc.getFavorites(itemId);
   }
 
+  async getMusicFolder(folderId?: string): Promise<LmsFolderItem[]> {
+    return this.rpc.getMusicFolder(folderId);
+  }
+
+  async playFolderItem(
+    item: LmsFolderItem,
+    cmd: QueueCommand = 'load',
+    playerId?: string,
+  ): Promise<void> {
+    const target = this.requirePlayerId(playerId);
+    await this.rpc.playFolderItem(target, item, cmd);
+    await this.refreshAfterMutation(target);
+  }
+
+  async getRadiosAndApps(): Promise<LmsRadioOrApp[]> {
+    return this.rpc.getRadiosAndApps();
+  }
+
+  async getBrowseItems(cmd: string, itemId?: string): Promise<LmsRadioOrApp[]> {
+    return this.rpc.getBrowseItems(cmd, itemId);
+  }
+
+  async playBrowseItem(cmd: string, itemId: string, playerId?: string): Promise<void> {
+    const target = this.requirePlayerId(playerId);
+    await this.rpc.playBrowseItem(target, cmd, itemId);
+    await this.refreshAfterMutation(target);
+  }
+
   async search(term: string, limit?: number): Promise<LmsSearchResults> {
     return this.rpc.search(term, limit);
   }
@@ -619,6 +736,16 @@ export class LmsManager extends EventEmitter {
   async queueAlbum(albumId: string, cmd: QueueCommand = 'load', playerId?: string): Promise<void> {
     const target = this.requirePlayerId(playerId);
     await this.rpc.queueAlbum(target, albumId, cmd);
+    await this.refreshAfterMutation(target);
+  }
+
+  async playAlbumFromTrack(
+    albumId: string,
+    trackIndex: number,
+    playerId?: string,
+  ): Promise<void> {
+    const target = this.requirePlayerId(playerId);
+    await this.rpc.playAlbumFromTrack(target, albumId, trackIndex);
     await this.refreshAfterMutation(target);
   }
 
@@ -654,6 +781,11 @@ export class LmsManager extends EventEmitter {
     await this.refreshAfterMutation(target);
   }
 
+  async getQueueSlice(start: number, limit = 100, playerId?: string): Promise<LmsTrack[]> {
+    const target = this.requirePlayerId(playerId);
+    return this.rpc.getQueueSlice(target, start, limit);
+  }
+
   async jumpToQueueIndex(index: number, playerId?: string): Promise<void> {
     const target = this.requirePlayerId(playerId);
     await this.rpc.jumpToQueueIndex(target, index);
@@ -663,6 +795,12 @@ export class LmsManager extends EventEmitter {
   async removeQueueIndex(index: number, playerId?: string): Promise<void> {
     const target = this.requirePlayerId(playerId);
     await this.rpc.removeQueueIndex(target, index);
+    await this.refreshAfterMutation(target);
+  }
+
+  async moveQueueItem(fromIndex: number, toIndex: number, playerId?: string): Promise<void> {
+    const target = this.requirePlayerId(playerId);
+    await this.rpc.moveQueueItem(target, fromIndex, toIndex);
     await this.refreshAfterMutation(target);
   }
 
@@ -684,6 +822,8 @@ export class LmsManager extends EventEmitter {
 
   dispose(): void {
     this.disposed = true;
+    this.autoReconnectAllowed = false;
+    this.clearReconnectTimer();
     this.connectSeq += 1;
     this.statusSeq += 1;
     this.stopPolling();
@@ -998,6 +1138,38 @@ export class LmsManager extends EventEmitter {
     };
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || !this.autoReconnectAllowed) {
+      return;
+    }
+    this.clearReconnectTimer();
+    this.reconnectAttempt += 1;
+    const delayMs = computeReconnectDelayMs(this.reconnectAttempt);
+    const nextRetryAt = Date.now() + delayMs;
+
+    this.updateConnectionState({
+      reconnecting: true,
+      reconnectAttempt: this.reconnectAttempt,
+      nextRetryAt,
+    });
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed || !this.autoReconnectAllowed) {
+        return;
+      }
+      void this.connect(undefined, { isAutoRetry: true });
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
   private handlePollError(err: unknown): void {
     if (this.disposed) {
       return;
@@ -1007,10 +1179,14 @@ export class LmsManager extends EventEmitter {
       this.consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES &&
       this.connectionState.status === 'connected'
     ) {
+      this.stopPolling();
+      this.telnet.disconnect();
       this.updateConnectionState({
         status: 'error',
+        telnetConnected: false,
         error: getErrorMessage(err),
       });
+      this.scheduleReconnect();
     }
   }
 

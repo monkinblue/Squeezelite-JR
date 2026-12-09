@@ -3,9 +3,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   DenonAvrClient,
   denonVolumeToDb,
+  extractXmlTag,
   formatDenonVolumeCommand,
+  formatZone2VolumeCommand,
   parseAvrMessage,
   parseDenonVolumeToken,
+  parseSsdpHeaders,
 } from '../electron/services/denonAvr';
 
 describe('Denon / Marantz AVR Protocol', () => {
@@ -57,6 +60,46 @@ describe('Denon / Marantz AVR Protocol', () => {
     expect(parseAvrMessage('MUOFF')).toEqual({ muted: false });
     expect(parseAvrMessage('SIMPLAY')).toEqual({ inputSource: 'MPLAY' });
     expect(parseAvrMessage('MSPURE DIRECT')).toEqual({ soundMode: 'PURE DIRECT' });
+
+    // Zone 2 parsing
+    expect(parseAvrMessage('Z2ON')).toEqual({ zone2Power: 'ON' });
+    expect(parseAvrMessage('Z2OFF')).toEqual({ zone2Power: 'STANDBY' });
+    expect(parseAvrMessage('Z2MUON')).toEqual({ zone2Muted: true });
+    expect(parseAvrMessage('Z2MUOFF')).toEqual({ zone2Muted: false });
+    expect(parseAvrMessage('Z245')).toEqual({ zone2Volume: 45, zone2VolumeDb: -35 });
+    expect(parseAvrMessage('Z2CD')).toEqual({ zone2InputSource: 'CD' });
+    expect(parseAvrMessage('Z2MPLAY')).toEqual({ zone2InputSource: 'MPLAY' });
+    expect(parseAvrMessage('Z2FAVORITE1')).toBeNull();
+    expect(formatZone2VolumeCommand(42)).toBe('Z242');
+    expect(formatZone2VolumeCommand(8)).toBe('Z208');
+  });
+
+  it('parses SSDP response headers and UPnP description XML tags for AVR auto-discovery', () => {
+    const rawSsdp = [
+      'HTTP/1.1 200 OK',
+      'CACHE-CONTROL: max-age=1800',
+      'LOCATION: http://192.168.1.40:60006/upnp/desc/aios_device/aios_device.xml',
+      'ST: urn:schemas-denon-com:device:ACT-Denon:1',
+      'SERVER: Linux/3.x UPnP/1.0 Denon/1.0',
+      '',
+    ].join('\r\n');
+
+    const headers = parseSsdpHeaders(rawSsdp);
+    expect(headers.location).toBe(
+      'http://192.168.1.40:60006/upnp/desc/aios_device/aios_device.xml',
+    );
+    expect(headers.st).toContain('ACT-Denon');
+
+    const xml = `
+      <root><device>
+        <friendlyName>Living Room &amp; Denon</friendlyName>
+        <manufacturer>Denon</manufacturer>
+        <modelName>AVR-X3800H</modelName>
+      </device></root>
+    `;
+    expect(extractXmlTag(xml, 'friendlyName')).toBe('Living Room & Denon');
+    expect(extractXmlTag(xml, 'manufacturer')).toBe('Denon');
+    expect(extractXmlTag(xml, 'modelName')).toBe('AVR-X3800H');
   });
 
   it('connects to a mock TCP Denon AVR, parses telemetry, and enforces safety maxVolume', async () => {

@@ -7,9 +7,11 @@ import {
   type DeepPartial,
   type LmsConfig,
   type LmsConnectionState,
+  type LmsFolderItem,
   type LmsPlayer,
   type LmsPlayerStatus,
   type PlaybackAction,
+  type PlayerAudioPrefs,
   type QueueCommand,
   type ShortcutAction,
   type SqueezeliteJrApi,
@@ -53,7 +55,8 @@ const api: SqueezeliteJrApi = {
     fetchArtworkDataUrl: (url: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_FETCH_ARTWORK_DATA_URL, url),
 
-    getPlayers: () => ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_PLAYERS),
+    getPlayers: (forceRefresh?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_PLAYERS, forceRefresh),
     setActivePlayer: (playerId: string | null) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_SET_ACTIVE_PLAYER, playerId),
     getPlayerStatus: (playerId?: string) =>
@@ -74,12 +77,20 @@ const api: SqueezeliteJrApi = {
       ipcRenderer.invoke(IPC_CHANNELS.LMS_SET_SHUFFLE, mode, playerId),
     setRepeat: (mode: 0 | 1 | 2, playerId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_SET_REPEAT, mode, playerId),
-    syncPlayers: (masterId: string, targetId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.LMS_SYNC_PLAYERS, masterId, targetId),
+    syncPlayers: (leaderPlayerId: string, joiningPlayerId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_SYNC_PLAYERS, leaderPlayerId, joiningPlayerId),
     unsyncPlayer: (playerId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_UNSYNC_PLAYER, playerId),
     renamePlayer: (playerId: string, name: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_RENAME_PLAYER, playerId, name),
+    triggerRescan: (mode: 'rescan' | 'wipecache') =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_TRIGGER_RESCAN, mode),
+    setSleepTimer: (seconds: number, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_SET_SLEEP_TIMER, seconds, playerId),
+    getPlayerAudioPrefs: (playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_PLAYER_AUDIO_PREFS, playerId),
+    setPlayerAudioPrefs: (patch: Partial<PlayerAudioPrefs>, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_SET_PLAYER_AUDIO_PREFS, patch, playerId),
 
     getAlbums: (options?: AlbumQueryOptions) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_ALBUMS, options),
@@ -95,11 +106,22 @@ const api: SqueezeliteJrApi = {
       ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_PLAYLIST_TRACKS, playlistId),
     getFavorites: (itemId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_FAVORITES, itemId),
+    getMusicFolder: (folderId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_MUSIC_FOLDER, folderId),
+    playFolderItem: (item: LmsFolderItem, cmd?: QueueCommand, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_PLAY_FOLDER_ITEM, item, cmd, playerId),
+    getRadiosAndApps: () => ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_RADIOS_AND_APPS),
+    getBrowseItems: (cmd: string, itemId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_BROWSE_ITEMS, cmd, itemId),
+    playBrowseItem: (cmd: string, itemId: string, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_PLAY_BROWSE_ITEM, cmd, itemId, playerId),
     search: (term: string, limit?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_SEARCH, term, limit),
 
     queueAlbum: (albumId: string, cmd?: QueueCommand, playerId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_QUEUE_ALBUM, albumId, cmd, playerId),
+    playAlbumFromTrack: (albumId: string, trackIndex: number, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_PLAY_ALBUM_FROM_TRACK, albumId, trackIndex, playerId),
     queueArtist: (artistId: string, cmd?: QueueCommand, playerId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_QUEUE_ARTIST, artistId, cmd, playerId),
     queueTrack: (trackId: string, cmd?: QueueCommand, playerId?: string) =>
@@ -112,6 +134,10 @@ const api: SqueezeliteJrApi = {
       ipcRenderer.invoke(IPC_CHANNELS.LMS_JUMP_TO_QUEUE_INDEX, index, playerId),
     removeQueueIndex: (index: number, playerId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_REMOVE_QUEUE_INDEX, index, playerId),
+    moveQueueItem: (fromIndex: number, toIndex: number, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_MOVE_QUEUE_ITEM, fromIndex, toIndex, playerId),
+    getQueueSlice: (start: number, limit: number, playerId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.LMS_GET_QUEUE_SLICE, start, limit, playerId),
     clearQueue: (playerId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.LMS_CLEAR_QUEUE, playerId),
     saveQueueAsPlaylist: (name: string, playerId?: string) =>
@@ -140,6 +166,7 @@ const api: SqueezeliteJrApi = {
 
   avr: {
     getState: () => ipcRenderer.invoke(IPC_CHANNELS.AVR_GET_STATE),
+    discover: (timeoutMs?: number) => ipcRenderer.invoke(IPC_CHANNELS.AVR_DISCOVER, timeoutMs),
     connect: (host?: string, port?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.AVR_CONNECT, host, port),
     disconnect: () => ipcRenderer.invoke(IPC_CHANNELS.AVR_DISCONNECT),
@@ -152,6 +179,13 @@ const api: SqueezeliteJrApi = {
     setInput: (sourceCode: string) => ipcRenderer.invoke(IPC_CHANNELS.AVR_SET_INPUT, sourceCode),
     setSoundMode: (modeCode: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.AVR_SET_SOUND_MODE, modeCode),
+    setZone2Power: (on: boolean) => ipcRenderer.invoke(IPC_CHANNELS.AVR_SET_ZONE2_POWER, on),
+    setZone2Volume: (volume: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AVR_SET_ZONE2_VOLUME, volume),
+    setZone2Mute: (muted: boolean | 'toggle') =>
+      ipcRenderer.invoke(IPC_CHANNELS.AVR_SET_ZONE2_MUTE, muted),
+    setZone2Input: (sourceCode: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AVR_SET_ZONE2_INPUT, sourceCode),
     sendRaw: (command: string) => ipcRenderer.invoke(IPC_CHANNELS.AVR_SEND_RAW, command),
     onStateChanged: (cb) => subscribe<AvrState>(IPC_CHANNELS.EVENT_AVR_STATE_CHANGED, cb),
   },
@@ -173,6 +207,8 @@ const api: SqueezeliteJrApi = {
     close: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_CLOSE),
     setFullScreen: (fullScreen?: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.WINDOW_SET_FULLSCREEN, fullScreen),
+    toggleMiniPlayer: (enabled?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TOGGLE_MINI_PLAYER, enabled),
     toggleDevTools: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TOGGLE_DEVTOOLS),
     setZoom: (zoomFactor: number) => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_SET_ZOOM, zoomFactor),
     onStateChanged: (cb) => subscribe<WindowState>(IPC_CHANNELS.EVENT_WINDOW_STATE_CHANGED, cb),

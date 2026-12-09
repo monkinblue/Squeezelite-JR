@@ -1167,6 +1167,11 @@ export function createInitialDemoAvrState(): AvrState {
     muted: false,
     inputSource: 'MPLAY',
     soundMode: 'PURE DIRECT',
+    zone2Power: 'STANDBY',
+    zone2Volume: 38,
+    zone2VolumeDb: -42,
+    zone2Muted: false,
+    zone2InputSource: 'NET',
     lastError: null,
     lastUpdated: Date.now(),
   };

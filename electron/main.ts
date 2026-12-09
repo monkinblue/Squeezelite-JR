@@ -5,6 +5,8 @@ import {
   BrowserWindow,
   ipcMain,
   nativeImage,
+  protocol,
+  screen,
   shell,
   type WebContents,
 } from 'electron';
@@ -14,20 +16,37 @@ import {
   type AppSettings,
   type DeepPartial,
   type LmsConfig,
+  type LmsFolderItem,
   type LmsPlayerStatus,
   type PlaybackAction,
+  type PlayerAudioPrefs,
   type QueueCommand,
   type ShortcutAction,
   type SqueezeliteConfig,
   type WebviewSkin,
+  type WindowBounds,
   type WindowState,
 } from '../src/shared/types';
-import { DenonAvrClient } from './services/denonAvr';
+import { DenonAvrClient, discoverDenonAvrs } from './services/denonAvr';
 import { LmsManager, type LmsNewTrackEvent } from './services/lmsManager';
 import { SettingsStore } from './services/settingsStore';
 import { SqueezeliteManager } from './services/squeezeliteProcess';
 import { WindowsNativeService } from './services/windowsNative';
 import { sendWakeOnLan } from './services/wol';
+
+// Register custom privileged scheme for authenticated LMS artwork proxy before app ready
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'lms-art',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      bypassCSP: true,
+    },
+  },
+]);
 
 // Set Windows App User Model ID so native notifications display "Squeezelite-JR"
 if (process.platform === 'win32') {
@@ -42,6 +61,14 @@ if (!gotSingleInstanceLock) {
 let mainWindow: BrowserWindow | null = null;
 let isQuitting = false;
 let currentZoomFactor = 1.0;
+let isMiniPlayer = false;
+let savedNormalBounds: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isMaximized: boolean;
+} | null = null;
 
 const settingsStore = new SettingsStore();
 const lmsManager = new LmsManager();
@@ -77,14 +104,89 @@ function getWindowState(): WindowState {
     return {
       isMaximized: false,
       isFullScreen: false,
+      isMiniPlayer,
       zoomFactor: currentZoomFactor,
     };
   }
   return {
     isMaximized: mainWindow.isMaximized(),
     isFullScreen: mainWindow.isFullScreen(),
+    isMiniPlayer,
     zoomFactor: currentZoomFactor,
   };
+}
+
+function toggleMiniPlayerMode(forceEnabled?: boolean): WindowState {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    isMiniPlayer = false;
+    return getWindowState();
+  }
+
+  const nextEnabled = typeof forceEnabled === 'boolean' ? forceEnabled : !isMiniPlayer;
+  if (nextEnabled === isMiniPlayer) {
+    return getWindowState();
+  }
+
+  if (nextEnabled) {
+    if (mainWindow.isFullScreen()) {
+      mainWindow.setFullScreen(false);
+    }
+    const wasMaximized = mainWindow.isMaximized();
+    const normal = mainWindow.getNormalBounds();
+    savedNormalBounds = {
+      x: normal.x,
+      y: normal.y,
+      width: Math.max(960, normal.width),
+      height: Math.max(620, normal.height),
+      isMaximized: wasMaximized,
+    };
+    if (wasMaximized) {
+      mainWindow.unmaximize();
+    }
+
+    isMiniPlayer = true;
+    const display = screen.getDisplayMatching(normal);
+    const workArea = display.workArea;
+    const miniWidth = 420;
+    const miniHeight = 112;
+    const targetX = Math.max(workArea.x, workArea.x + workArea.width - miniWidth - 24);
+    const targetY = Math.max(workArea.y, workArea.y + workArea.height - miniHeight - 24);
+
+    mainWindow.setMinimumSize(380, 96);
+    mainWindow.setResizable(false);
+    mainWindow.setAlwaysOnTop(true, 'floating');
+    mainWindow.setBounds(
+      { x: targetX, y: targetY, width: miniWidth, height: miniHeight },
+      false,
+    );
+  } else {
+    isMiniPlayer = false;
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(960, 620);
+
+    const restore = savedNormalBounds;
+    if (restore) {
+      mainWindow.setBounds(
+        {
+          x: restore.x,
+          y: restore.y,
+          width: Math.max(960, restore.width),
+          height: Math.max(620, restore.height),
+        },
+        false,
+      );
+      if (restore.isMaximized) {
+        mainWindow.maximize();
+      }
+    } else {
+      mainWindow.setSize(1360, 860, false);
+      mainWindow.center();
+    }
+  }
+
+  emitWindowState();
+  return getWindowState();
 }
 
 function emitWindowState(): void {
@@ -156,7 +258,6 @@ function attachShortcutInterceptor(contents: WebContents): void {
         mainWindow.setFullScreen(!mainWindow.isFullScreen());
         emitWindowState();
       }
-      broadcastToRenderer(IPC_CHANNELS.EVENT_SHORTCUT_TRIGGERED, 'toggle-fullscreen');
       return;
     }
     if (key === 'F12') {
@@ -168,7 +269,6 @@ function attachShortcutInterceptor(contents: WebContents): void {
           mainWindow.webContents.openDevTools({ mode: 'detach' });
         }
       }
-      broadcastToRenderer(IPC_CHANNELS.EVENT_SHORTCUT_TRIGGERED, 'toggle-devtools');
       return;
     }
 
@@ -189,6 +289,15 @@ function attachShortcutInterceptor(contents: WebContents): void {
         trigger('toggle-webview');
         return;
       }
+      if (lower === 'm' && input.shift) {
+        event.preventDefault();
+        toggleMiniPlayerMode();
+        return;
+      }
+      if (lower === 'k' && !input.shift) {
+        trigger('command-palette');
+        return;
+      }
       if (lower === 'a' && input.shift) {
         trigger('toggle-avr');
         return;
@@ -197,13 +306,69 @@ function attachShortcutInterceptor(contents: WebContents): void {
   });
 }
 
+function isBoundsVisibleOnAnyDisplay(bounds: WindowBounds): boolean {
+  if (typeof bounds.x !== 'number' || typeof bounds.y !== 'number') {
+    return false;
+  }
+  const displays = screen.getAllDisplays();
+  const minVisibleMargin = 60;
+  return displays.some(({ workArea }) => {
+    const overlapX =
+      Math.min(bounds.x! + bounds.width, workArea.x + workArea.width) -
+      Math.max(bounds.x!, workArea.x);
+    const overlapY =
+      Math.min(bounds.y! + bounds.height, workArea.y + workArea.height) -
+      Math.max(bounds.y!, workArea.y);
+    return overlapX >= minVisibleMargin && overlapY >= minVisibleMargin;
+  });
+}
+
+let saveBoundsTimer: NodeJS.Timeout | null = null;
+
+function schedulePersistWindowBounds(win: BrowserWindow): void {
+  if (saveBoundsTimer) {
+    clearTimeout(saveBoundsTimer);
+  }
+  saveBoundsTimer = setTimeout(() => {
+    saveBoundsTimer = null;
+    if (!win || win.isDestroyed() || win.isFullScreen() || isMiniPlayer) {
+      return;
+    }
+    const normal = win.getNormalBounds();
+    if (normal.width < 400 || normal.height < 100) {
+      return;
+    }
+    const nextBounds: WindowBounds = {
+      x: normal.x,
+      y: normal.y,
+      width: normal.width,
+      height: normal.height,
+      isMaximized: win.isMaximized(),
+    };
+    settingsStore.update({ windows: { windowBounds: nextBounds } });
+  }, 450);
+  saveBoundsTimer.unref?.();
+}
+
 function createMainWindow(settings: AppSettings): BrowserWindow {
   const iconPath = resolveAssetPath('icon.png');
   const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
 
+  const savedBounds = settings.windows.windowBounds;
+  const width =
+    savedBounds && Number.isFinite(savedBounds.width)
+      ? Math.max(960, Math.round(savedBounds.width))
+      : 1360;
+  const height =
+    savedBounds && Number.isFinite(savedBounds.height)
+      ? Math.max(620, Math.round(savedBounds.height))
+      : 860;
+  const hasVisiblePosition = Boolean(savedBounds && isBoundsVisibleOnAnyDisplay(savedBounds));
+
   const win = new BrowserWindow({
-    width: 1360,
-    height: 860,
+    width,
+    height,
+    ...(hasVisiblePosition && savedBounds ? { x: savedBounds.x, y: savedBounds.y } : {}),
     minWidth: 960,
     minHeight: 620,
     frame: false,
@@ -239,6 +404,10 @@ function createMainWindow(settings: AppSettings): BrowserWindow {
       settings.windows.startMinimized ||
       (launchedWithAutostart && settings.windows.runInBackground);
 
+    if (savedBounds?.isMaximized && !shouldStartHidden) {
+      win.maximize();
+    }
+
     if (!shouldStartHidden) {
       win.show();
     }
@@ -249,8 +418,20 @@ function createMainWindow(settings: AppSettings): BrowserWindow {
     emitWindowState();
   });
 
-  win.on('maximize', () => emitWindowState());
-  win.on('unmaximize', () => emitWindowState());
+  win.on('maximize', () => {
+    emitWindowState();
+    schedulePersistWindowBounds(win);
+  });
+  win.on('unmaximize', () => {
+    emitWindowState();
+    schedulePersistWindowBounds(win);
+  });
+  win.on('resize', () => {
+    schedulePersistWindowBounds(win);
+  });
+  win.on('move', () => {
+    schedulePersistWindowBounds(win);
+  });
   win.on('enter-full-screen', () => emitWindowState());
   win.on('leave-full-screen', () => emitWindowState());
 
@@ -285,11 +466,34 @@ function wireServices(): void {
       });
     },
     onVolumeDelta: (delta: number) => {
+      const currentSettings = settingsStore.get();
+      if (
+        currentSettings.avr.enabled &&
+        currentSettings.avr.routeCtrlVolumeToAvr &&
+        avrClient.getState().connected
+      ) {
+        const direction = delta >= 0 ? 'up' : 'down';
+        void avrClient.volumeStep(direction).catch((err) => {
+          console.warn('[main] AVR volume hotkey failed:', err);
+        });
+        return;
+      }
       void lmsManager.adjustVolume(delta).catch((err) => {
         console.warn('[main] Volume hotkey failed:', err);
       });
     },
     onToggleMute: () => {
+      const currentSettings = settingsStore.get();
+      if (
+        currentSettings.avr.enabled &&
+        currentSettings.avr.routeCtrlVolumeToAvr &&
+        avrClient.getState().connected
+      ) {
+        void avrClient.setMute('toggle').catch((err) => {
+          console.warn('[main] AVR mute hotkey failed:', err);
+        });
+        return;
+      }
       void lmsManager.setMute('toggle').catch((err) => {
         console.warn('[main] Mute toggle failed:', err);
       });
@@ -456,7 +660,12 @@ function registerIpcHandlers(): void {
   );
 
   // LMS Players & Playback
-  ipcMain.handle(IPC_CHANNELS.LMS_GET_PLAYERS, () => lmsManager.getPlayers());
+  ipcMain.handle(IPC_CHANNELS.LMS_GET_PLAYERS, async (_event, forceRefresh?: boolean) => {
+    if (forceRefresh) {
+      await lmsManager.refreshAll();
+    }
+    return lmsManager.getPlayers();
+  });
   ipcMain.handle(IPC_CHANNELS.LMS_SET_ACTIVE_PLAYER, async (_event, playerId: string | null) => {
     const status = await lmsManager.setActivePlayer(playerId);
     settingsStore.update({ lms: { activePlayerId: playerId } });
@@ -492,14 +701,32 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.LMS_SET_REPEAT, (_event, mode: 0 | 1 | 2, playerId?: string) =>
     lmsManager.setRepeat(mode, playerId),
   );
-  ipcMain.handle(IPC_CHANNELS.LMS_SYNC_PLAYERS, (_event, masterId: string, targetId: string) =>
-    lmsManager.syncPlayers(masterId, targetId),
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_SYNC_PLAYERS,
+    (_event, leaderPlayerId: string, joiningPlayerId: string) =>
+      lmsManager.syncPlayers(leaderPlayerId, joiningPlayerId),
   );
   ipcMain.handle(IPC_CHANNELS.LMS_UNSYNC_PLAYER, (_event, playerId: string) =>
     lmsManager.unsyncPlayer(playerId),
   );
   ipcMain.handle(IPC_CHANNELS.LMS_RENAME_PLAYER, (_event, playerId: string, name: string) =>
     lmsManager.renamePlayer(playerId, name),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_TRIGGER_RESCAN,
+    (_event, mode: 'rescan' | 'wipecache') => lmsManager.triggerRescan(mode),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_SET_SLEEP_TIMER,
+    (_event, seconds: number, playerId?: string) => lmsManager.setSleepTimer(seconds, playerId),
+  );
+  ipcMain.handle(IPC_CHANNELS.LMS_GET_PLAYER_AUDIO_PREFS, (_event, playerId?: string) =>
+    lmsManager.getPlayerAudioPrefs(playerId),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_SET_PLAYER_AUDIO_PREFS,
+    (_event, patch: Partial<PlayerAudioPrefs>, playerId?: string) =>
+      lmsManager.setPlayerAudioPrefs(patch, playerId),
   );
 
   // LMS Queue & Library
@@ -526,6 +753,23 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.LMS_GET_FAVORITES, (_event, itemId?: string) =>
     lmsManager.getFavorites(itemId),
   );
+  ipcMain.handle(IPC_CHANNELS.LMS_GET_MUSIC_FOLDER, (_event, folderId?: string) =>
+    lmsManager.getMusicFolder(folderId),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_PLAY_FOLDER_ITEM,
+    (_event, item: LmsFolderItem, cmd?: QueueCommand, playerId?: string) =>
+      lmsManager.playFolderItem(item, cmd, playerId),
+  );
+  ipcMain.handle(IPC_CHANNELS.LMS_GET_RADIOS_AND_APPS, () => lmsManager.getRadiosAndApps());
+  ipcMain.handle(IPC_CHANNELS.LMS_GET_BROWSE_ITEMS, (_event, cmd: string, itemId?: string) =>
+    lmsManager.getBrowseItems(cmd, itemId),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_PLAY_BROWSE_ITEM,
+    (_event, cmd: string, itemId: string, playerId?: string) =>
+      lmsManager.playBrowseItem(cmd, itemId, playerId),
+  );
   ipcMain.handle(IPC_CHANNELS.LMS_SEARCH, (_event, term: string, limit?: number) =>
     lmsManager.search(term, limit),
   );
@@ -533,6 +777,11 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.LMS_QUEUE_ALBUM,
     (_event, albumId: string, cmd?: QueueCommand, playerId?: string) =>
       lmsManager.queueAlbum(albumId, cmd, playerId),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_PLAY_ALBUM_FROM_TRACK,
+    (_event, albumId: string, trackIndex: number, playerId?: string) =>
+      lmsManager.playAlbumFromTrack(albumId, trackIndex, playerId),
   );
   ipcMain.handle(
     IPC_CHANNELS.LMS_QUEUE_ARTIST,
@@ -561,6 +810,16 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.LMS_REMOVE_QUEUE_INDEX,
     (_event, index: number, playerId?: string) => lmsManager.removeQueueIndex(index, playerId),
   );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_MOVE_QUEUE_ITEM,
+    (_event, fromIndex: number, toIndex: number, playerId?: string) =>
+      lmsManager.moveQueueItem(fromIndex, toIndex, playerId),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.LMS_GET_QUEUE_SLICE,
+    (_event, start: number, limit: number, playerId?: string) =>
+      lmsManager.getQueueSlice(start, limit, playerId),
+  );
   ipcMain.handle(IPC_CHANNELS.LMS_CLEAR_QUEUE, (_event, playerId?: string) =>
     lmsManager.clearQueue(playerId),
   );
@@ -580,6 +839,9 @@ function registerIpcHandlers(): void {
 
   // Denon / Marantz AVR
   ipcMain.handle(IPC_CHANNELS.AVR_GET_STATE, () => avrClient.getState());
+  ipcMain.handle(IPC_CHANNELS.AVR_DISCOVER, (_event, timeoutMs?: number) =>
+    discoverDenonAvrs(timeoutMs),
+  );
   ipcMain.handle(IPC_CHANNELS.AVR_CONNECT, (_event, host?: string, port?: number) =>
     avrClient.connect(host, port),
   );
@@ -600,6 +862,18 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(IPC_CHANNELS.AVR_SET_SOUND_MODE, (_event, modeCode: string) =>
     avrClient.setSoundMode(modeCode),
+  );
+  ipcMain.handle(IPC_CHANNELS.AVR_SET_ZONE2_POWER, (_event, on: boolean) =>
+    avrClient.setZone2Power(on),
+  );
+  ipcMain.handle(IPC_CHANNELS.AVR_SET_ZONE2_VOLUME, (_event, volume: number) =>
+    avrClient.setZone2Volume(volume),
+  );
+  ipcMain.handle(IPC_CHANNELS.AVR_SET_ZONE2_MUTE, (_event, muted: boolean | 'toggle') =>
+    avrClient.setZone2Mute(muted),
+  );
+  ipcMain.handle(IPC_CHANNELS.AVR_SET_ZONE2_INPUT, (_event, sourceCode: string) =>
+    avrClient.setZone2Input(sourceCode),
   );
   ipcMain.handle(IPC_CHANNELS.AVR_SEND_RAW, (_event, command: string) =>
     avrClient.sendRaw(command),
@@ -655,6 +929,9 @@ function registerIpcHandlers(): void {
     mainWindow.setFullScreen(target);
     emitWindowState();
   });
+  ipcMain.handle(IPC_CHANNELS.WINDOW_TOGGLE_MINI_PLAYER, (_event, enabled?: boolean) =>
+    toggleMiniPlayerMode(enabled),
+  );
   ipcMain.handle(IPC_CHANNELS.WINDOW_TOGGLE_DEVTOOLS, () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       return;
@@ -714,9 +991,48 @@ app.on('before-quit', () => {
 app.whenReady().then(async () => {
   const settings = settingsStore.load();
 
+  // Register authenticated artwork proxy protocol (enables Basic Auth artwork & CORS-free canvas sampling)
+  protocol.handle('lms-art', async (request) => {
+    try {
+      const parsed = new URL(request.url);
+      const targetUrl = parsed.searchParams.get('url');
+      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+        return new Response('Invalid artwork URL', { status: 400 });
+      }
+      const headers = lmsManager.getArtworkRequestHeaders(targetUrl);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      try {
+        const upstream = await fetch(targetUrl, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        if (!upstream.ok) {
+          return new Response(null, { status: upstream.status });
+        }
+        const buf = await upstream.arrayBuffer();
+        const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': contentType,
+            'Cache-Control': 'public, max-age=3600',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      return new Response(null, { status: 502 });
+    }
+  });
+
   wireServices();
   registerIpcHandlers();
 
+  lmsManager.setUseArtworkProxy(true);
   lmsManager.setLocalPlayerMac(settings.squeezelite.macAddress);
   lmsManager.configure(settings.lms);
 

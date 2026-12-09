@@ -1,7 +1,10 @@
 import React from 'react';
 import {
   Copy,
+  Loader2,
+  Minimize2,
   Minus,
+  Search,
   SlidersHorizontal,
   Square,
   X,
@@ -16,11 +19,14 @@ export const TitleBar: React.FC = () => {
     avrState,
     avrDrawerOpen,
     setAvrDrawerOpen,
+    setCommandPaletteOpen,
     windowState,
     setZoom,
-    setActiveView,
+    toggleMiniPlayer,
+    openSettingsTab,
     connectLms,
     demoMode,
+    setDemoMode,
   } = useApp();
 
   const zoomPercent = Math.round(windowState.zoomFactor * 100);
@@ -54,7 +60,7 @@ export const TitleBar: React.FC = () => {
       void connectLms();
       return;
     }
-    setActiveView('settings');
+    openSettingsTab('lms');
   };
 
   const avrLive = avrState.connected || demoMode;
@@ -88,11 +94,11 @@ export const TitleBar: React.FC = () => {
         {demoMode && (
           <button
             type="button"
-            onClick={() => setActiveView('settings')}
-            className="app-no-drag px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition-colors cursor-pointer"
-            title="Demo Mode active — click to configure live LMS in Settings"
+            onClick={() => setDemoMode(false)}
+            className="app-no-drag px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition-colors cursor-pointer"
+            title="Demo Mode active — click to exit Demo Mode and return to live LMS"
           >
-            DEMO
+            DEMO · Exit
           </button>
         )}
       </div>
@@ -100,6 +106,36 @@ export const TitleBar: React.FC = () => {
       {/* Right: Status Pills + AVR + Windows Caption Buttons */}
       <div className="app-no-drag flex items-center h-full">
         <div className="flex items-center gap-1.5 pr-2">
+          {/* Live LMS Scan Progress Indicator */}
+          {connection.libraryStats?.scanning && (
+            <button
+              type="button"
+              onClick={() => openSettingsTab('lms')}
+              className="h-7 px-2.5 rounded-full bg-[#1db954]/15 border border-[#1db954]/35 flex items-center gap-1.5 text-[11px] font-semibold text-[#1ed760] transition-colors hover:bg-[#1db954]/25 cursor-pointer max-w-[180px]"
+              title={connection.libraryStats.scanProgress || 'LMS Library scan in progress'}
+            >
+              <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {connection.libraryStats.scanProgress || 'Scanning…'}
+              </span>
+            </button>
+          )}
+
+          {/* Ctrl+K Command Palette Quick Launcher */}
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="hidden sm:flex h-7 px-2.5 rounded-full bg-[#121215] hover:bg-[#1c1c21] border border-white/[0.08] items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
+            title="Command Palette (Ctrl+K)"
+            aria-label="Open command palette (Ctrl+K)"
+          >
+            <Search className="h-3 w-3" aria-hidden="true" />
+            <span className="text-[11px]">Jump…</span>
+            <kbd className="rounded bg-white/[0.07] px-1 py-0.5 font-mono text-[9px] text-zinc-400">
+              Ctrl+K
+            </kbd>
+          </button>
+
           {/* LMS Status Pill */}
           <button
             type="button"
@@ -165,6 +201,17 @@ export const TitleBar: React.FC = () => {
                 </span>
               </>
             )}
+          </button>
+
+          {/* Mini-Player Floating Mode Toggle */}
+          <button
+            type="button"
+            onClick={() => void toggleMiniPlayer(true)}
+            aria-label="Switch to Mini-Player mode"
+            title="Mini-Player Mode (Ctrl+Shift+M)"
+            className="h-7 w-7 rounded-full bg-[#121215] hover:bg-[#1c1c21] border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-white transition-colors cursor-pointer"
+          >
+            <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
 

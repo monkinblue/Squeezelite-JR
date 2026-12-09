@@ -13,21 +13,27 @@ import {
   type AppSettings,
   type AvrState,
   type DeepPartial,
+  type DiscoveredAvr,
   type DiscoveredServer,
   type LmsAlbum,
   type LmsArtist,
   type LmsConfig,
   type LmsConnectionState,
   type LmsFavorite,
+  type LmsFolderItem,
   type LmsGenre,
   type LmsPlayer,
   type LmsPlayerStatus,
   type LmsPlaylist,
+  type LmsRadioOrApp,
   type LmsSearchResults,
   type LmsTrack,
   type PagedResult,
   type PlaybackAction,
+  type PlayerAudioPrefs,
   type QueueCommand,
+  type RoomPreset,
+  type SettingsTab,
   type SqueezeliteStatus,
   type TelnetEventMessage,
   type UiView,
@@ -50,11 +56,17 @@ import {
   INITIAL_DEMO_PLAYLISTS,
   type DemoPlaylistRecord,
 } from '../data/demoData';
-import { useAmbientColor } from '../hooks/useAmbientColor';
+import {
+  getSyncedMemberIds,
+  planPresetSyncOperations,
+} from '../utils/roomGrouping';
 
 const MAX_TELNET_LOGS = 100;
 const TOAST_TTL_MS = 4000;
 const MAX_TOASTS = 5;
+const INTERPOLATION_TICK_MS = 250;
+const HEARTBEAT_SNAP_THRESHOLD_SEC = 1.75;
+const SEEK_GUARD_MS = 1800;
 
 const INITIAL_LIVE_CONNECTION: LmsConnectionState = {
   status: 'disconnected',
@@ -96,6 +108,11 @@ const INITIAL_LIVE_AVR: AvrState = {
   muted: false,
   inputSource: '',
   soundMode: '',
+  zone2Power: 'UNKNOWN',
+  zone2Volume: 0,
+  zone2VolumeDb: -80,
+  zone2Muted: false,
+  zone2InputSource: '',
   lastError: null,
   lastUpdated: 0,
 };
@@ -103,7 +120,16 @@ const INITIAL_LIVE_AVR: AvrState = {
 const INITIAL_WINDOW_STATE: WindowState = {
   isMaximized: false,
   isFullScreen: false,
+  isMiniPlayer: false,
   zoomFactor: 1.0,
+};
+
+const DEFAULT_AUDIO_PREFS: PlayerAudioPrefs = {
+  transitionType: 0,
+  transitionDuration: 10,
+  replayGainMode: 0,
+  syncVolume: false,
+  digitalVolumeControl: true,
 };
 
 function mergeSettings(base: AppSettings, patch: DeepPartial<AppSettings>): AppSettings {
@@ -113,6 +139,10 @@ function mergeSettings(base: AppSettings, patch: DeepPartial<AppSettings>): AppS
     avr: { ...base.avr, ...(patch.avr ?? {}) },
     wol: { ...base.wol, ...(patch.wol ?? {}) },
     windows: { ...base.windows, ...(patch.windows ?? {}) },
+    roomPresets:
+      patch.roomPresets !== undefined
+        ? patch.roomPresets.map((p) => ({ ...p, memberIds: [...p.memberIds] }))
+        : base.roomPresets.map((p) => ({ ...p, memberIds: [...p.memberIds] })),
   };
 }
 
@@ -167,6 +197,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     createInitialDemoSqueezeliteStatus,
   );
   const [demoAvrState, setDemoAvrState] = useState<AvrState>(createInitialDemoAvrState);
+  const [demoAudioPrefs, setDemoAudioPrefs] = useState<Record<string, PlayerAudioPrefs>>({});
 
   // Discovery & Telnet logs
   const [discoveredServers, setDiscoveredServers] = useState<DiscoveredServer[]>([]);
@@ -175,11 +206,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // UI state
   const [activeView, setActiveView] = useState<UiView>('library');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('lms');
   const [webviewSkin, setWebviewSkinState] = useState<WebviewSkin>('material');
   const [webviewReloadToken, setWebviewReloadToken] = useState<number>(0);
   const [avrDrawerOpen, setAvrDrawerOpen] = useState<boolean>(false);
   const [queueDrawerOpen, setQueueDrawerOpen] = useState<boolean>(false);
+  const [groupDrawerOpen, setGroupDrawerOpen] = useState<boolean>(false);
+  const [groupRoomsLeaderId, setGroupRoomsLeaderId] = useState<string | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
+  const [audioPrefsPlayerId, setAudioPrefsPlayerId] = useState<string | null>(null);
+  const [pendingArtistFilter, setPendingArtistFilter] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<LmsAlbum | null>(null);
+  const [libraryRevision, setLibraryRevision] = useState<number>(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -211,12 +252,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const squeezeliteStatus = demoMode ? demoSqueezeliteStatus : liveSqueezeliteStatus;
   const avrState = demoMode ? demoAvrState : liveAvrState;
-
-  // Dynamic Ambient Glow synchronized to currently playing track artwork
-  useAmbientColor(
-    playerStatus?.currentTrack?.artworkUrl,
-    playerStatus?.currentTrack?.album || playerStatus?.currentTrack?.title,
-  );
 
   // --------------------------------------------------------------------------
   // Toasts (4s auto-dismiss)
@@ -255,9 +290,71 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
+  const librarySessionKey = useMemo(() => {
+    if (demoMode) {
+      return `demo:${libraryRevision}`;
+    }
+    return `live:${liveConnection.status}:${liveConnection.host}:${liveConnection.httpPort}:${liveConnection.serverUuid}:${libraryRevision}`;
+  }, [
+    demoMode,
+    liveConnection.status,
+    liveConnection.host,
+    liveConnection.httpPort,
+    liveConnection.serverUuid,
+    libraryRevision,
+  ]);
+
+  const openGroupRooms = useCallback(
+    (leaderId?: string) => {
+      setGroupRoomsLeaderId(leaderId ?? activePlayerId ?? players[0]?.id ?? null);
+      setGroupDrawerOpen(true);
+    },
+    [activePlayerId, players],
+  );
+
+  const openSettingsTab = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setActiveView('settings');
+  }, []);
+
+  const openAudioPrefs = useCallback(
+    (playerId?: string) => {
+      setAudioPrefsPlayerId(playerId ?? activePlayerId ?? players[0]?.id ?? null);
+    },
+    [activePlayerId, players],
+  );
+
+  const closeAudioPrefs = useCallback(() => {
+    setAudioPrefsPlayerId(null);
+  }, []);
+
+  const navigateToArtist = useCallback((artistId: string, artistName: string) => {
+    setSelectedAlbum(null);
+    setPendingArtistFilter({ id: artistId, name: artistName });
+    setActiveView('library');
+  }, []);
+
+  const clearPendingArtistFilter = useCallback(() => {
+    setPendingArtistFilter(null);
+  }, []);
+
   const setDemoMode = useCallback(
     (enabled: boolean) => {
+      setSelectedAlbum(null);
       setDemoModeState(enabled);
+      setLibraryRevision((n) => n + 1);
+
+      if (!enabled && window.squeezeliteJr) {
+        const api = window.squeezeliteJr;
+        void Promise.allSettled([
+          api.lms.getConnectionState().then(setLiveConnection),
+          api.lms.getPlayers().then(setLivePlayers),
+          api.lms.getPlayerStatus().then(setLivePlayerStatus),
+        ]).then(() => {
+          setLibraryRevision((n) => n + 1);
+        });
+      }
+
       pushToast({
         tone: 'info',
         title: enabled ? 'Demo Mode enabled' : 'Demo Mode disabled',
@@ -585,7 +682,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   // --------------------------------------------------------------------------
-  // Smooth 1-Second Elapsed Time Interpolation
+  // Smooth Client-Side Progress Bar Interpolation (250ms tick + anti-jitter)
   // --------------------------------------------------------------------------
 
   const [interpolatedTime, setInterpolatedTime] = useState<number>(
@@ -596,24 +693,117 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const statusUpdatedAt = playerStatus?.updatedAt ?? 0;
   const statusMode = playerStatus?.mode ?? 'stop';
   const statusDuration = playerStatus?.duration ?? 0;
-  const statusTrackId = playerStatus?.currentTrack?.id ?? '';
+  const statusRate = playerStatus?.rate ?? 1;
+  const statusTrackKey = playerStatus?.currentTrack
+    ? `${playerStatus.currentTrack.id}|${playerStatus.currentTrack.title}|${playerStatus.playlistCurIndex}`
+    : '';
+  const statusPlayerId = activePlayer?.id ?? playerStatus?.playerId ?? '';
   const statusRepeat = playerStatus?.repeat ?? 0;
 
-  useEffect(() => {
-    setInterpolatedTime(statusTime);
-  }, [statusTime, statusUpdatedAt, statusTrackId, activePlayer?.id]);
+  const playbackClockRef = useRef<{
+    baseTime: number;
+    anchorMs: number;
+    rate: number;
+    trackKey: string;
+    playerId: string;
+    mode: string;
+    pendingSeekTarget: number | null;
+    pendingSeekUntilMs: number;
+  }>({
+    baseTime: statusTime,
+    anchorMs: Date.now(),
+    rate: statusRate || 1,
+    trackKey: statusTrackKey,
+    playerId: statusPlayerId,
+    mode: statusMode,
+    pendingSeekTarget: null,
+    pendingSeekUntilMs: 0,
+  });
 
+  // Reconcile incoming LMS heartbeats smoothly without backward jumps or jitter
+  useEffect(() => {
+    const now = Date.now();
+    const clock = playbackClockRef.current;
+    const sameTrack = clock.trackKey === statusTrackKey && clock.playerId === statusPlayerId;
+    const effectiveRate = statusRate > 0 ? statusRate : 1;
+    const clampedStatusTime =
+      statusDuration > 0 ? clamp(statusTime, 0, statusDuration) : Math.max(0, statusTime);
+
+    // Clear or guard against stale pre-seek heartbeats right after user seeks
+    if (clock.pendingSeekTarget !== null) {
+      if (
+        !sameTrack ||
+        now >= clock.pendingSeekUntilMs ||
+        Math.abs(clampedStatusTime - clock.pendingSeekTarget) <= 2.0
+      ) {
+        clock.pendingSeekTarget = null;
+        clock.pendingSeekUntilMs = 0;
+      } else if (statusMode === 'play') {
+        // Ignore stale heartbeat that hasn't reflected the seek yet
+        return;
+      }
+    }
+
+    // Immediate snap on track/player change, pause/stop, or transition into playing
+    if (!sameTrack || statusMode !== 'play' || clock.mode !== 'play') {
+      clock.baseTime = clampedStatusTime;
+      clock.anchorMs = now;
+      clock.rate = effectiveRate;
+      clock.trackKey = statusTrackKey;
+      clock.playerId = statusPlayerId;
+      clock.mode = statusMode;
+      setInterpolatedTime(clampedStatusTime);
+      return;
+    }
+
+    // Same track actively playing: predict current local position and reconcile drift smoothly
+    const elapsedSinceAnchor = Math.max(0, (now - clock.anchorMs) / 1000);
+    const predicted =
+      statusDuration > 0
+        ? clamp(clock.baseTime + elapsedSinceAnchor * clock.rate, 0, statusDuration)
+        : Math.max(0, clock.baseTime + elapsedSinceAnchor * clock.rate);
+
+    const drift = clampedStatusTime - predicted;
+
+    if (Math.abs(drift) > HEARTBEAT_SNAP_THRESHOLD_SEC) {
+      // External seek or major jump on server
+      clock.baseTime = clampedStatusTime;
+      clock.anchorMs = now;
+      clock.rate = effectiveRate;
+      setInterpolatedTime(clampedStatusTime);
+    } else if (drift >= 0) {
+      // Server slightly ahead: advance anchor cleanly
+      clock.baseTime = clampedStatusTime;
+      clock.anchorMs = now;
+      clock.rate = effectiveRate;
+      setInterpolatedTime(clampedStatusTime);
+    } else {
+      // Server heartbeat slightly behind our smooth local clock (network/poll latency):
+      // Never jump backward — keep predicted position and gently damp rate until converged.
+      clock.baseTime = predicted;
+      clock.anchorMs = now;
+      clock.rate = clamp(effectiveRate + drift / 2.5, 0.72, effectiveRate);
+    }
+  }, [
+    statusTime,
+    statusUpdatedAt,
+    statusMode,
+    statusDuration,
+    statusRate,
+    statusTrackKey,
+    statusPlayerId,
+  ]);
+
+  // Smooth 250ms client-side interpolation tick while playing
   useEffect(() => {
     if (statusMode !== 'play' || statusDuration <= 0) {
       return;
     }
 
-    const anchorMs = Date.now();
-    const baseTime = statusTime;
-
-    const timer = setInterval(() => {
-      const elapsedSec = (Date.now() - anchorMs) / 1000;
-      const next = Math.min(statusDuration, baseTime + elapsedSec);
+    const timer = window.setInterval(() => {
+      const clock = playbackClockRef.current;
+      const elapsedSec = Math.max(0, (Date.now() - clock.anchorMs) / 1000);
+      const next = clamp(clock.baseTime + elapsedSec * clock.rate, 0, statusDuration);
       setInterpolatedTime(next);
 
       if (demoMode && next >= statusDuration) {
@@ -628,15 +818,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           void playbackControl('next');
         }
       }
-    }, 1000);
+    }, INTERPOLATION_TICK_MS);
 
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [
     statusMode,
     statusDuration,
-    statusTime,
-    statusUpdatedAt,
-    statusTrackId,
     statusRepeat,
     demoMode,
     resolveDemoPlayerId,
@@ -761,7 +948,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const state = await window.squeezeliteJr.lms.connect(config);
           setLiveConnection(state);
           if (state.status === 'connected') {
+            setSelectedAlbum(null);
             setDemoModeState(false);
+            setLibraryRevision((n) => n + 1);
             pushToast({
               tone: 'success',
               title: `Connected to ${state.serverName || state.host}`,
@@ -839,24 +1028,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const seek = useCallback(
     async (seconds: number, playerId?: string): Promise<void> => {
+      const clampedTarget = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+      const now = Date.now();
+      const clock = playbackClockRef.current;
+      clock.baseTime = clampedTarget;
+      clock.anchorMs = now;
+      clock.pendingSeekTarget = clampedTarget;
+      clock.pendingSeekUntilMs = now + SEEK_GUARD_MS;
+      setInterpolatedTime(clampedTarget);
+
       if (demoMode) {
         const targetId = resolveDemoPlayerId(playerId);
         setDemoStatuses((prev) => {
           const cur = prev[targetId];
           if (!cur) return prev;
-          const clamped = clamp(seconds, 0, Math.max(0, cur.duration));
+          const clamped = clamp(clampedTarget, 0, Math.max(0, cur.duration));
           return {
             ...prev,
-            [targetId]: { ...cur, time: clamped, updatedAt: Date.now() },
+            [targetId]: { ...cur, time: clamped, updatedAt: now },
           };
         });
-        setInterpolatedTime(Math.max(0, seconds));
         return;
       }
 
       try {
-        setInterpolatedTime(Math.max(0, seconds));
-        await window.squeezeliteJr?.lms.seek(seconds, playerId ?? activePlayerId ?? undefined);
+        await window.squeezeliteJr?.lms.seek(clampedTarget, playerId ?? activePlayerId ?? undefined);
       } catch (err) {
         pushToast({ tone: 'error', title: 'Seek failed', detail: formatError(err) });
       }
@@ -1033,36 +1229,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const syncPlayers = useCallback(
-    async (masterId: string, targetId: string): Promise<void> => {
-      if (masterId === targetId) return;
+    async (leaderPlayerId: string, joiningPlayerId: string): Promise<void> => {
+      if (!leaderPlayerId || !joiningPlayerId || leaderPlayerId === joiningPlayerId) return;
       if (demoMode) {
-        setDemoPlayers((prev) =>
-          prev.map((p) => {
-            if (p.id === masterId) {
-              const slaves = p.syncSlaves.includes(targetId)
+        let resolvedLeaderId = leaderPlayerId;
+        setDemoPlayers((prev) => {
+          // If leaderPlayerId is already a follower in an existing group, join its root master
+          const leaderObj = prev.find((p) => p.id === leaderPlayerId);
+          if (leaderObj?.syncMaster && prev.some((p) => p.id === leaderObj.syncMaster)) {
+            resolvedLeaderId = leaderObj.syncMaster;
+          }
+          const rootLeader = prev.find((p) => p.id === resolvedLeaderId);
+          return prev.map((p) => {
+            if (p.id === resolvedLeaderId) {
+              const slaves = p.syncSlaves.includes(joiningPlayerId)
                 ? p.syncSlaves
-                : [...p.syncSlaves, targetId];
-              return { ...p, syncSlaves: slaves };
+                : [...p.syncSlaves, joiningPlayerId];
+              return { ...p, syncMaster: null, syncSlaves: slaves };
             }
-            if (p.id === targetId) {
-              return { ...p, syncMaster: masterId, syncSlaves: [] };
+            if (p.id === joiningPlayerId) {
+              return {
+                ...p,
+                power: true,
+                isPlaying: rootLeader?.isPlaying ?? p.isPlaying,
+                mode: rootLeader?.mode ?? p.mode,
+                syncMaster: resolvedLeaderId,
+                syncSlaves: [],
+              };
             }
+            // If another player had joiningPlayerId as master or slave, cleanly detach
             return {
               ...p,
-              syncSlaves: p.syncSlaves.filter((id) => id !== targetId),
+              syncMaster: p.syncMaster === joiningPlayerId ? null : p.syncMaster,
+              syncSlaves: p.syncSlaves.filter((id) => id !== joiningPlayerId),
             };
-          }),
-        );
+          });
+        });
         setDemoStatuses((prev) => {
-          const master = prev[masterId];
-          const target = prev[targetId];
-          if (!master || !target) return prev;
-          const group = Array.from(new Set([...master.syncedWith, masterId, targetId]));
-          return {
-            ...prev,
-            [masterId]: { ...master, syncedWith: group.filter((id) => id !== masterId) },
-            [targetId]: {
-              ...target,
+          const master = prev[resolvedLeaderId] ?? prev[leaderPlayerId];
+          const joining = prev[joiningPlayerId];
+          if (!master || !joining) return prev;
+          const group = Array.from(
+            new Set([...master.syncedWith, resolvedLeaderId, joiningPlayerId]),
+          );
+          const next: Record<string, LmsPlayerStatus> = { ...prev };
+          for (const memberId of group) {
+            const existing = prev[memberId];
+            if (!existing) continue;
+            next[memberId] = {
+              ...existing,
+              power: memberId === joiningPlayerId ? true : existing.power,
               currentTrack: master.currentTrack,
               queue: master.queue,
               playlistCurIndex: master.playlistCurIndex,
@@ -1070,18 +1286,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               mode: master.mode,
               time: master.time,
               duration: master.duration,
-              syncedWith: group.filter((id) => id !== targetId),
+              syncedWith: group.filter((id) => id !== memberId),
               updatedAt: Date.now(),
-            },
-          };
+            };
+          }
+          return next;
         });
-        pushToast({ tone: 'success', title: 'Players synchronized' });
+        pushToast({ tone: 'success', title: 'Room joined sync group' });
         return;
       }
 
       try {
-        await window.squeezeliteJr?.lms.syncPlayers(masterId, targetId);
-        pushToast({ tone: 'success', title: 'Players synchronized' });
+        // LMS protocol: [leaderPlayerId, ['sync', joiningPlayerId]] preserves leader's queue
+        await window.squeezeliteJr?.lms.syncPlayers(leaderPlayerId, joiningPlayerId);
+        pushToast({ tone: 'success', title: 'Room joined sync group' });
       } catch (err) {
         pushToast({ tone: 'error', title: 'Sync failed', detail: formatError(err) });
       }
@@ -1090,42 +1308,257 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const unsyncPlayer = useCallback(
-    async (playerId: string): Promise<void> => {
+    async (roomId: string): Promise<void> => {
+      if (!roomId) return;
       if (demoMode) {
-        setDemoPlayers((prev) =>
-          prev.map((p) => {
-            if (p.id === playerId) {
+        setDemoPlayers((prev) => {
+          // If the removed room was a syncMaster with 2+ remaining slaves, promote first slave
+          const remainingSlaves = prev.filter(
+            (p) => p.id !== roomId && p.syncMaster === roomId,
+          );
+          const promotedLeaderId =
+            remainingSlaves.length >= 2 ? remainingSlaves[0].id : null;
+
+          return prev.map((p) => {
+            if (p.id === roomId) {
               return { ...p, syncMaster: null, syncSlaves: [] };
+            }
+            if (promotedLeaderId && p.id === promotedLeaderId) {
+              return {
+                ...p,
+                syncMaster: null,
+                syncSlaves: remainingSlaves.slice(1).map((s) => s.id),
+              };
+            }
+            if (p.syncMaster === roomId) {
+              return {
+                ...p,
+                syncMaster: promotedLeaderId,
+                syncSlaves: [],
+              };
             }
             return {
               ...p,
-              syncMaster: p.syncMaster === playerId ? null : p.syncMaster,
-              syncSlaves: p.syncSlaves.filter((id) => id !== playerId),
+              syncSlaves: p.syncSlaves.filter((id) => id !== roomId),
             };
-          }),
-        );
+          });
+        });
         setDemoStatuses((prev) => {
           const next: Record<string, LmsPlayerStatus> = {};
           for (const [id, st] of Object.entries(prev)) {
             next[id] = {
               ...st,
-              syncedWith: id === playerId ? [] : st.syncedWith.filter((s) => s !== playerId),
+              syncedWith: id === roomId ? [] : st.syncedWith.filter((s) => s !== roomId),
             };
           }
           return next;
         });
-        pushToast({ tone: 'info', title: 'Player unsynced' });
+        pushToast({ tone: 'info', title: 'Room removed from group' });
         return;
       }
 
       try {
-        await window.squeezeliteJr?.lms.unsyncPlayer(playerId);
-        pushToast({ tone: 'info', title: 'Player unsynced' });
+        // LMS protocol: [roomId, ['sync', '-']]
+        await window.squeezeliteJr?.lms.unsyncPlayer(roomId);
+        pushToast({ tone: 'info', title: 'Room removed from group' });
       } catch (err) {
         pushToast({ tone: 'error', title: 'Unsync failed', detail: formatError(err) });
       }
     },
     [demoMode, pushToast],
+  );
+
+  const groupAllRooms = useCallback(
+    async (leaderPlayerId: string): Promise<void> => {
+      const currentGroup = getSyncedMemberIds(players, leaderPlayerId);
+      const toJoin = players.filter(
+        (p) => p.connected && p.id !== leaderPlayerId && !currentGroup.has(p.id),
+      );
+      if (toJoin.length === 0) {
+        pushToast({ tone: 'info', title: 'All connected rooms are already grouped' });
+        return;
+      }
+
+      if (demoMode) {
+        for (const room of toJoin) {
+          await syncPlayers(leaderPlayerId, room.id);
+        }
+        return;
+      }
+
+      try {
+        for (const room of toJoin) {
+          await window.squeezeliteJr?.lms.syncPlayers(leaderPlayerId, room.id);
+        }
+        pushToast({
+          tone: 'success',
+          title: `Grouped ${toJoin.length + currentGroup.size} rooms`,
+        });
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Group all failed', detail: formatError(err) });
+      }
+    },
+    [players, demoMode, syncPlayers, pushToast],
+  );
+
+  const ungroupAllRooms = useCallback(
+    async (leaderPlayerId: string): Promise<void> => {
+      const currentGroup = Array.from(getSyncedMemberIds(players, leaderPlayerId));
+      const followers = currentGroup.filter((id) => id !== leaderPlayerId);
+      if (followers.length === 0) {
+        pushToast({ tone: 'info', title: 'No synced rooms to ungroup' });
+        return;
+      }
+
+      if (demoMode) {
+        for (const roomId of followers) {
+          await unsyncPlayer(roomId);
+        }
+        return;
+      }
+
+      try {
+        for (const roomId of followers) {
+          await window.squeezeliteJr?.lms.unsyncPlayer(roomId);
+        }
+        pushToast({ tone: 'info', title: 'Ungrouped all rooms' });
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Ungroup failed', detail: formatError(err) });
+      }
+    },
+    [players, demoMode, unsyncPlayer, pushToast],
+  );
+
+  const setGroupVolumes = useCallback(
+    async (volumes: Record<string, number>): Promise<void> => {
+      const entries = Object.entries(volumes);
+      if (entries.length === 0) return;
+
+      if (demoMode) {
+        setDemoPlayers((prev) =>
+          prev.map((p) => {
+            if (volumes[p.id] === undefined) return p;
+            const nextVol = Math.round(clamp(volumes[p.id], 0, 100));
+            return { ...p, volume: nextVol, muted: nextVol === 0 ? p.muted : false };
+          }),
+        );
+        setDemoStatuses((prev) => {
+          const next = { ...prev };
+          const now = Date.now();
+          for (const [id, rawVol] of entries) {
+            const cur = next[id];
+            if (!cur) continue;
+            const clamped = Math.round(clamp(rawVol, 0, 100));
+            next[id] = {
+              ...cur,
+              volume: clamped,
+              muted: clamped === 0 ? cur.muted : false,
+              updatedAt: now,
+            };
+          }
+          return next;
+        });
+        return;
+      }
+
+      await Promise.allSettled(
+        entries.map(([id, rawVol]) =>
+          window.squeezeliteJr?.lms.setVolume(Math.round(clamp(rawVol, 0, 100)), id),
+        ),
+      );
+    },
+    [demoMode],
+  );
+
+  const saveRoomPreset = useCallback(
+    async (name: string, leaderId: string, memberIds: string[]): Promise<RoomPreset> => {
+      const trimmed = name.trim();
+      const uniqueMembers = Array.from(new Set([leaderId, ...memberIds].filter(Boolean)));
+      const preset: RoomPreset = {
+        id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: trimmed || 'Room Group',
+        leaderId,
+        memberIds: uniqueMembers,
+        createdAt: Date.now(),
+      };
+
+      const existing = settings.roomPresets ?? [];
+      const filtered = existing.filter(
+        (p) => p.name.toLowerCase() !== preset.name.toLowerCase(),
+      );
+      await updateSettings({ roomPresets: [...filtered, preset] });
+      pushToast({
+        tone: 'success',
+        title: `Saved preset "${preset.name}"`,
+        detail: `${uniqueMembers.length} room${uniqueMembers.length === 1 ? '' : 's'}`,
+      });
+      return preset;
+    },
+    [settings.roomPresets, updateSettings, pushToast],
+  );
+
+  const deleteRoomPreset = useCallback(
+    async (presetId: string): Promise<void> => {
+      const existing = settings.roomPresets ?? [];
+      const target = existing.find((p) => p.id === presetId);
+      const next = existing.filter((p) => p.id !== presetId);
+      await updateSettings({ roomPresets: next });
+      if (target) {
+        pushToast({ tone: 'info', title: `Deleted preset "${target.name}"` });
+      }
+    },
+    [settings.roomPresets, updateSettings, pushToast],
+  );
+
+  const applyRoomPreset = useCallback(
+    async (preset: RoomPreset): Promise<void> => {
+      const plan = planPresetSyncOperations(players, preset);
+      if (!plan.effectiveLeaderId) {
+        pushToast({
+          tone: 'warning',
+          title: `Cannot apply "${preset.name}"`,
+          detail: 'None of the rooms in this preset are currently connected.',
+        });
+        return;
+      }
+
+      try {
+        if (demoMode) {
+          for (const roomId of plan.toUnsync) {
+            await unsyncPlayer(roomId);
+          }
+          for (const op of plan.toSync) {
+            await syncPlayers(op.leaderPlayerId, op.joiningPlayerId);
+          }
+          await selectPlayer(plan.effectiveLeaderId);
+        } else {
+          for (const roomId of plan.toUnsync) {
+            await window.squeezeliteJr?.lms.unsyncPlayer(roomId);
+          }
+          for (const op of plan.toSync) {
+            await window.squeezeliteJr?.lms.syncPlayers(op.leaderPlayerId, op.joiningPlayerId);
+          }
+          await selectPlayer(plan.effectiveLeaderId);
+        }
+
+        const activeCount = preset.memberIds.length - plan.missingIds.length;
+        pushToast({
+          tone: plan.missingIds.length > 0 ? 'warning' : 'success',
+          title: `Applied preset "${preset.name}"`,
+          detail:
+            plan.missingIds.length > 0
+              ? `${activeCount} connected (${plan.missingIds.length} offline)`
+              : `${activeCount} room${activeCount === 1 ? '' : 's'} synced`,
+        });
+      } catch (err) {
+        pushToast({
+          tone: 'error',
+          title: `Failed to apply "${preset.name}"`,
+          detail: formatError(err),
+        });
+      }
+    },
+    [players, demoMode, unsyncPlayer, syncPlayers, selectPlayer, pushToast],
   );
 
   const renamePlayer = useCallback(
@@ -1154,6 +1587,136 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     },
     [demoMode, pushToast],
+  );
+
+  const triggerRescan = useCallback(
+    async (mode: 'rescan' | 'wipecache'): Promise<void> => {
+      if (demoMode) {
+        setDemoConnection((prev) => ({
+          ...prev,
+          libraryStats: prev.libraryStats
+            ? { ...prev.libraryStats, scanning: true, scanProgress: 'Discovering tracks (42%)' }
+            : null,
+        }));
+        pushToast({
+          tone: 'info',
+          title: mode === 'wipecache' ? 'Full Wipe & Rescan started' : 'Library Rescan started',
+          detail: 'Demo scan will complete shortly',
+        });
+        window.setTimeout(() => {
+          setDemoConnection((prev) => ({
+            ...prev,
+            libraryStats: prev.libraryStats
+              ? { ...prev.libraryStats, scanning: false, scanProgress: undefined }
+              : null,
+          }));
+          pushToast({ tone: 'success', title: 'Library scan complete' });
+        }, 3500);
+        return;
+      }
+
+      try {
+        await window.squeezeliteJr?.lms.triggerRescan(mode);
+        pushToast({
+          tone: 'success',
+          title: mode === 'wipecache' ? 'Full Wipe & Rescan triggered' : 'Library Rescan triggered',
+          detail: 'Lyrion Music Server is scanning in the background.',
+        });
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Rescan failed', detail: formatError(err) });
+      }
+    },
+    [demoMode, pushToast],
+  );
+
+  const setSleepTimer = useCallback(
+    async (seconds: number, playerId?: string): Promise<void> => {
+      const clamped = Math.max(0, Math.floor(seconds));
+      if (demoMode) {
+        const targetId = resolveDemoPlayerId(playerId);
+        setDemoStatuses((prev) => {
+          const cur = prev[targetId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [targetId]: {
+              ...cur,
+              sleepRemainingSec: clamped,
+              updatedAt: Date.now(),
+            },
+          };
+        });
+        pushToast({
+          tone: 'info',
+          title:
+            clamped > 0
+              ? `Sleep timer set for ${Math.round(clamped / 60)} min`
+              : 'Sleep timer cancelled',
+        });
+        return;
+      }
+
+      try {
+        await window.squeezeliteJr?.lms.setSleepTimer(clamped, playerId ?? activePlayerId ?? undefined);
+        pushToast({
+          tone: 'info',
+          title:
+            clamped > 0
+              ? `Sleep timer set for ${Math.round(clamped / 60)} min`
+              : 'Sleep timer cancelled',
+        });
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Sleep timer failed', detail: formatError(err) });
+      }
+    },
+    [demoMode, resolveDemoPlayerId, activePlayerId, pushToast],
+  );
+
+  const getPlayerAudioPrefs = useCallback(
+    async (playerId?: string): Promise<PlayerAudioPrefs> => {
+      if (demoMode) {
+        const targetId = resolveDemoPlayerId(playerId);
+        return demoAudioPrefs[targetId] ?? { ...DEFAULT_AUDIO_PREFS };
+      }
+      if (!window.squeezeliteJr) return { ...DEFAULT_AUDIO_PREFS };
+      return window.squeezeliteJr.lms.getPlayerAudioPrefs(playerId ?? activePlayerId ?? undefined);
+    },
+    [demoMode, resolveDemoPlayerId, demoAudioPrefs, activePlayerId],
+  );
+
+  const setPlayerAudioPrefs = useCallback(
+    async (
+      patch: Partial<PlayerAudioPrefs>,
+      playerId?: string,
+    ): Promise<PlayerAudioPrefs> => {
+      if (demoMode) {
+        const targetId = resolveDemoPlayerId(playerId);
+        const merged: PlayerAudioPrefs = {
+          ...(demoAudioPrefs[targetId] ?? DEFAULT_AUDIO_PREFS),
+          ...patch,
+        };
+        setDemoAudioPrefs((prev) => ({ ...prev, [targetId]: merged }));
+        pushToast({ tone: 'success', title: 'Player audio preferences updated' });
+        return merged;
+      }
+      if (!window.squeezeliteJr) return { ...DEFAULT_AUDIO_PREFS, ...patch };
+      try {
+        const updated = await window.squeezeliteJr.lms.setPlayerAudioPrefs(
+          patch,
+          playerId ?? activePlayerId ?? undefined,
+        );
+        pushToast({ tone: 'success', title: 'Player audio preferences saved' });
+        return updated;
+      } catch (err) {
+        pushToast({
+          tone: 'error',
+          title: 'Failed to save audio preferences',
+          detail: formatError(err),
+        });
+        throw err;
+      }
+    },
+    [demoMode, resolveDemoPlayerId, demoAudioPrefs, activePlayerId, pushToast],
   );
 
   // --------------------------------------------------------------------------
@@ -1309,6 +1872,188 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [demoMode],
   );
 
+  const getMusicFolder = useCallback(
+    async (folderId?: string): Promise<LmsFolderItem[]> => {
+      if (demoMode) {
+        if (!folderId) {
+          return [
+            { id: 'demo-folder-flac', name: 'Hi-Res FLAC Masters', type: 'folder' },
+            { id: 'demo-folder-jazz', name: 'Late Night Jazz', type: 'folder' },
+            { id: 'demo-folder-ambient', name: 'Ambient & Electronic', type: 'folder' },
+          ];
+        }
+        const subset =
+          folderId === 'demo-folder-flac'
+            ? DEMO_TRACKS.slice(0, 8)
+            : folderId === 'demo-folder-jazz'
+              ? DEMO_TRACKS.filter((t) => t.genre === 'Jazz' || t.genre === 'Nu Jazz')
+              : DEMO_TRACKS.filter((t) => t.genre === 'Ambient' || t.genre === 'Electronic');
+        return subset.map((t) => ({
+          id: t.id,
+          name: `${String(t.trackNumber ?? 1).padStart(2, '0')} - ${t.artist} - ${t.title}.flac`,
+          type: 'track',
+          url: t.url,
+        }));
+      }
+      if (!window.squeezeliteJr) return [];
+      return window.squeezeliteJr.lms.getMusicFolder(folderId);
+    },
+    [demoMode],
+  );
+
+  const playFolderItem = useCallback(
+    async (item: LmsFolderItem, cmd: QueueCommand = 'load'): Promise<void> => {
+      if (demoMode) {
+        if (item.type === 'folder') {
+          const subset =
+            item.id === 'demo-folder-flac'
+              ? DEMO_TRACKS.slice(0, 8)
+              : item.id === 'demo-folder-jazz'
+                ? DEMO_TRACKS.filter((t) => t.genre === 'Jazz' || t.genre === 'Nu Jazz')
+                : DEMO_TRACKS.filter((t) => t.genre === 'Ambient' || t.genre === 'Electronic');
+          applyDemoQueueTracks(subset.length ? subset : DEMO_TRACKS.slice(0, 6), cmd, item.name);
+        } else {
+          const track = DEMO_TRACKS.find((t) => t.id === item.id);
+          if (track) {
+            applyDemoQueueTracks([track], cmd, `${track.title} — ${track.artist}`);
+          }
+        }
+        return;
+      }
+      try {
+        await window.squeezeliteJr?.lms.playFolderItem(item, cmd, activePlayerId ?? undefined);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Failed to play folder item', detail: formatError(err) });
+      }
+    },
+    [demoMode, applyDemoQueueTracks, activePlayerId, pushToast],
+  );
+
+  const getRadiosAndApps = useCallback(async (): Promise<LmsRadioOrApp[]> => {
+    if (demoMode) {
+      return [
+        {
+          id: 'demo_radio',
+          cmd: 'demo_radio',
+          name: 'Internet Radio Stations',
+          kind: 'radio',
+          hasItems: true,
+          isAudio: false,
+        },
+        {
+          id: 'demo_ambient',
+          cmd: 'demo_ambient',
+          name: 'SomaFM Hi-Fi Streams',
+          kind: 'radio',
+          hasItems: true,
+          isAudio: false,
+        },
+        {
+          id: 'demo_podcast',
+          cmd: 'demo_podcast',
+          name: 'Studio Sessions & Podcasts',
+          kind: 'app',
+          hasItems: true,
+          isAudio: false,
+        },
+      ];
+    }
+    if (!window.squeezeliteJr) return [];
+    return window.squeezeliteJr.lms.getRadiosAndApps();
+  }, [demoMode]);
+
+  const getBrowseItems = useCallback(
+    async (cmd: string, itemId?: string): Promise<LmsRadioOrApp[]> => {
+      if (demoMode) {
+        if (cmd === 'demo_radio') {
+          return [
+            {
+              id: 'demo-rad-1',
+              cmd,
+              name: 'Radio Paradise — Main Mix (FLAC)',
+              kind: 'radio',
+              isAudio: true,
+              hasItems: false,
+            },
+            {
+              id: 'demo-rad-2',
+              cmd,
+              name: 'Radio Paradise — Mellow Mix (FLAC)',
+              kind: 'radio',
+              isAudio: true,
+              hasItems: false,
+            },
+            {
+              id: 'demo-rad-3',
+              cmd,
+              name: 'FIP Electro — Paris',
+              kind: 'radio',
+              isAudio: true,
+              hasItems: false,
+            },
+          ];
+        }
+        if (cmd === 'demo_ambient') {
+          return [
+            {
+              id: 'demo-rad-4',
+              cmd,
+              name: 'SomaFM — Groove Salad Classic',
+              kind: 'radio',
+              isAudio: true,
+              hasItems: false,
+            },
+            {
+              id: 'demo-rad-5',
+              cmd,
+              name: 'SomaFM — Drone Zone',
+              kind: 'radio',
+              isAudio: true,
+              hasItems: false,
+            },
+          ];
+        }
+        return [
+          {
+            id: 'demo-app-1',
+            cmd,
+            name: 'Tiny Desk Acoustic Sessions',
+            kind: 'app',
+            isAudio: true,
+            hasItems: false,
+          },
+          {
+            id: 'demo-app-2',
+            cmd,
+            name: 'Midnight Studio Mastering Talk',
+            kind: 'app',
+            isAudio: true,
+            hasItems: false,
+          },
+        ];
+      }
+      if (!window.squeezeliteJr) return [];
+      return window.squeezeliteJr.lms.getBrowseItems(cmd, itemId);
+    },
+    [demoMode],
+  );
+
+  const playBrowseItem = useCallback(
+    async (cmd: string, itemId: string): Promise<void> => {
+      if (demoMode) {
+        const subset = DEMO_TRACKS.slice(0, 4);
+        applyDemoQueueTracks(subset, 'load', 'Demo Stream');
+        return;
+      }
+      try {
+        await window.squeezeliteJr?.lms.playBrowseItem(cmd, itemId, activePlayerId ?? undefined);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Failed to play stream', detail: formatError(err) });
+      }
+    },
+    [demoMode, applyDemoQueueTracks, activePlayerId, pushToast],
+  );
+
   const searchLibrary = useCallback(
     async (term: string, limit = 25): Promise<LmsSearchResults> => {
       if (demoMode) {
@@ -1358,6 +2103,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     },
     [demoMode, applyDemoQueueTracks, activePlayerId, pushToast],
+  );
+
+  const playAlbumFromTrack = useCallback(
+    async (albumId: string, trackIndex: number): Promise<void> => {
+      if (demoMode) {
+        const album = DEMO_ALBUMS.find((a) => a.id === albumId);
+        const tracks = DEMO_TRACKS.filter((t) => t.albumId === albumId);
+        if (!tracks.length) return;
+        const safeIndex = clamp(Math.floor(trackIndex), 0, tracks.length - 1);
+        const targetId = resolveDemoPlayerId();
+        const now = Date.now();
+        const reindexed = reindexQueue(tracks);
+        const currentTrack = reindexed[safeIndex] ?? reindexed[0];
+
+        setDemoStatuses((prev) => {
+          const cur = prev[targetId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [targetId]: {
+              ...cur,
+              power: true,
+              mode: 'play',
+              time: 0,
+              duration: currentTrack?.duration ?? 0,
+              playlistTracks: reindexed.length,
+              playlistCurIndex: safeIndex,
+              currentTrack,
+              queue: reindexed,
+              updatedAt: now,
+            },
+          };
+        });
+        setDemoPlayers((prev) =>
+          prev.map((p) =>
+            p.id === targetId ? { ...p, power: true, isPlaying: true, mode: 'play' } : p,
+          ),
+        );
+        if (album) {
+          pushToast({
+            tone: 'success',
+            title: `Playing ${currentTrack?.title ?? album.title}`,
+            detail: album.title,
+          });
+        }
+        return;
+      }
+      try {
+        await window.squeezeliteJr?.lms.playAlbumFromTrack(
+          albumId,
+          trackIndex,
+          activePlayerId ?? undefined,
+        );
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Failed to play album track', detail: formatError(err) });
+      }
+    },
+    [demoMode, resolveDemoPlayerId, activePlayerId, pushToast],
   );
 
   const queueArtist = useCallback(
@@ -1532,6 +2335,81 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [demoMode, resolveDemoPlayerId, activePlayerId, pushToast],
   );
 
+  const moveQueueItem = useCallback(
+    async (fromIndex: number, toIndex: number): Promise<void> => {
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+      if (demoMode) {
+        const targetId = resolveDemoPlayerId();
+        setDemoStatuses((prev) => {
+          const cur = prev[targetId];
+          if (
+            !cur ||
+            fromIndex >= cur.queue.length ||
+            toIndex >= cur.queue.length
+          ) {
+            return prev;
+          }
+          const copy = [...cur.queue];
+          const [moved] = copy.splice(fromIndex, 1);
+          copy.splice(toIndex, 0, moved);
+          const reindexed = reindexQueue(copy);
+
+          let nextCurIdx = cur.playlistCurIndex;
+          if (cur.playlistCurIndex === fromIndex) {
+            nextCurIdx = toIndex;
+          } else if (fromIndex < cur.playlistCurIndex && toIndex >= cur.playlistCurIndex) {
+            nextCurIdx -= 1;
+          } else if (fromIndex > cur.playlistCurIndex && toIndex <= cur.playlistCurIndex) {
+            nextCurIdx += 1;
+          }
+
+          return {
+            ...prev,
+            [targetId]: {
+              ...cur,
+              playlistCurIndex: nextCurIdx,
+              currentTrack: reindexed[nextCurIdx] ?? cur.currentTrack,
+              queue: reindexed,
+              updatedAt: Date.now(),
+            },
+          };
+        });
+        return;
+      }
+      try {
+        await window.squeezeliteJr?.lms.moveQueueItem(
+          fromIndex,
+          toIndex,
+          activePlayerId ?? undefined,
+        );
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Failed to reorder queue', detail: formatError(err) });
+      }
+    },
+    [demoMode, resolveDemoPlayerId, activePlayerId, pushToast],
+  );
+
+  const getQueueSlice = useCallback(
+    async (start: number, limit = 100): Promise<LmsTrack[]> => {
+      if (demoMode) {
+        const targetId = resolveDemoPlayerId();
+        const q = demoStatuses[targetId]?.queue ?? [];
+        return q.slice(start, start + limit);
+      }
+      if (!window.squeezeliteJr) return [];
+      try {
+        return await window.squeezeliteJr.lms.getQueueSlice(
+          start,
+          limit,
+          activePlayerId ?? undefined,
+        );
+      } catch {
+        return [];
+      }
+    },
+    [demoMode, resolveDemoPlayerId, demoStatuses, activePlayerId],
+  );
+
   const clearQueue = useCallback(async (): Promise<void> => {
     if (demoMode) {
       const targetId = resolveDemoPlayerId();
@@ -1608,13 +2486,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     if (window.squeezeliteJr && !demoMode) {
+      setLibraryRevision((n) => n + 1);
       void Promise.allSettled([
-        window.squeezeliteJr.lms.getPlayers().then(setLivePlayers),
+        window.squeezeliteJr.lms.getPlayers(true).then(setLivePlayers),
         window.squeezeliteJr.lms.getPlayerStatus().then(setLivePlayerStatus),
       ]).then(() => {
-        pushToast({ tone: 'info', title: 'Refreshed LMS players & status' });
+        pushToast({ tone: 'info', title: 'Refreshed LMS library, players & status' });
       });
     } else {
+      setLibraryRevision((n) => n + 1);
       setDemoConnection((prev) => ({ ...prev, lastUpdated: Date.now() }));
       pushToast({ tone: 'info', title: 'Refreshed studio state' });
     }
@@ -1636,6 +2516,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setWindowState((prev) => ({ ...prev, zoomFactor: clamped }));
     },
     [pushToast],
+  );
+
+  const toggleMiniPlayer = useCallback(
+    async (enabled?: boolean): Promise<void> => {
+      if (window.squeezeliteJr) {
+        try {
+          const nextState = await window.squeezeliteJr.window.toggleMiniPlayer(enabled);
+          setWindowState(nextState);
+          return;
+        } catch (err) {
+          pushToast({
+            tone: 'error',
+            title: 'Mini-Player toggle failed',
+            detail: formatError(err),
+          });
+          return;
+        }
+      }
+      setWindowState((prev) => ({
+        ...prev,
+        isMiniPlayer: typeof enabled === 'boolean' ? enabled : !prev.isMiniPlayer,
+      }));
+    },
+    [pushToast],
+  );
+
+  const avrDiscover = useCallback(
+    async (timeoutMs = 2500): Promise<DiscoveredAvr[]> => {
+      if (demoMode) {
+        return [
+          {
+            host: '192.168.1.40',
+            name: 'Denon AVR-X3800H (Living Room)',
+            manufacturer: 'Denon',
+            model: 'AVR-X3800H',
+            brand: 'denon',
+            location: 'http://192.168.1.40:60006/upnp/desc/aios_device/aios_device.xml',
+          },
+          {
+            host: '192.168.1.44',
+            name: 'Marantz CINEMA 50 (Media Room)',
+            manufacturer: 'Marantz',
+            model: 'CINEMA 50',
+            brand: 'marantz',
+            location: 'http://192.168.1.44:60006/upnp/desc/aios_device/aios_device.xml',
+          },
+        ];
+      }
+      if (!window.squeezeliteJr) return [];
+      try {
+        return await window.squeezeliteJr.avr.discover(timeoutMs);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'AVR discovery failed', detail: formatError(err) });
+        return [];
+      }
+    },
+    [demoMode, pushToast],
   );
 
   const avrSetPower = useCallback(
@@ -1774,6 +2711,93 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [demoMode, pushToast],
   );
 
+  const avrSetZone2Power = useCallback(
+    async (on: boolean): Promise<void> => {
+      if (demoMode) {
+        setDemoAvrState((prev) => ({
+          ...prev,
+          zone2Power: on ? 'ON' : 'STANDBY',
+          lastUpdated: Date.now(),
+        }));
+        return;
+      }
+      try {
+        const next = await window.squeezeliteJr?.avr.setZone2Power(on);
+        if (next) setLiveAvrState(next);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Zone 2 power failed', detail: formatError(err) });
+      }
+    },
+    [demoMode, pushToast],
+  );
+
+  const avrSetZone2Volume = useCallback(
+    async (volume: number): Promise<void> => {
+      if (demoMode) {
+        setDemoAvrState((prev) => {
+          const maxVol = Math.floor(prev.maxVolume || 75);
+          const snapped = Math.round(clamp(volume, 0, maxVol));
+          return {
+            ...prev,
+            zone2Volume: snapped,
+            zone2VolumeDb: Number((snapped - 80).toFixed(1)),
+            zone2Muted: false,
+            lastUpdated: Date.now(),
+          };
+        });
+        return;
+      }
+      try {
+        const next = await window.squeezeliteJr?.avr.setZone2Volume(volume);
+        if (next) setLiveAvrState(next);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Zone 2 volume failed', detail: formatError(err) });
+      }
+    },
+    [demoMode, pushToast],
+  );
+
+  const avrSetZone2Mute = useCallback(
+    async (muted: boolean | 'toggle'): Promise<void> => {
+      if (demoMode) {
+        setDemoAvrState((prev) => ({
+          ...prev,
+          zone2Muted: muted === 'toggle' ? !prev.zone2Muted : muted,
+          lastUpdated: Date.now(),
+        }));
+        return;
+      }
+      try {
+        const next = await window.squeezeliteJr?.avr.setZone2Mute(muted);
+        if (next) setLiveAvrState(next);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Zone 2 mute failed', detail: formatError(err) });
+      }
+    },
+    [demoMode, pushToast],
+  );
+
+  const avrSetZone2Input = useCallback(
+    async (sourceCode: string): Promise<void> => {
+      if (demoMode) {
+        setDemoAvrState((prev) => ({
+          ...prev,
+          zone2InputSource: sourceCode,
+          zone2Power: 'ON',
+          lastUpdated: Date.now(),
+        }));
+        return;
+      }
+      try {
+        const next = await window.squeezeliteJr?.avr.setZone2Input(sourceCode);
+        if (next) setLiveAvrState(next);
+      } catch (err) {
+        pushToast({ tone: 'error', title: 'Zone 2 input failed', detail: formatError(err) });
+      }
+    },
+    [demoMode, pushToast],
+  );
+
   const avrRefresh = useCallback(async (): Promise<void> => {
     if (demoMode) {
       setDemoAvrState((prev) => ({ ...prev, lastUpdated: Date.now() }));
@@ -1805,6 +2829,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       activeView,
       setActiveView,
+      settingsTab,
+      setSettingsTab,
+      openSettingsTab,
       webviewSkin,
       setWebviewSkin,
       webviewReloadToken,
@@ -1813,10 +2840,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAvrDrawerOpen,
       queueDrawerOpen,
       setQueueDrawerOpen,
+      groupDrawerOpen,
+      setGroupDrawerOpen,
+      groupRoomsLeaderId,
+      openGroupRooms,
+      commandPaletteOpen,
+      setCommandPaletteOpen,
+      audioPrefsPlayerId,
+      openAudioPrefs,
+      closeAudioPrefs,
+      pendingArtistFilter,
+      navigateToArtist,
+      clearPendingArtistFilter,
       selectedAlbum,
       setSelectedAlbum,
       demoMode,
       setDemoMode,
+      librarySessionKey,
       isElectron,
       toasts,
       pushToast,
@@ -1838,7 +2878,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setRepeat,
       syncPlayers,
       unsyncPlayer,
+      groupAllRooms,
+      ungroupAllRooms,
+      setGroupVolumes,
+      saveRoomPreset,
+      deleteRoomPreset,
+      applyRoomPreset,
       renamePlayer,
+      triggerRescan,
+      setSleepTimer,
+      getPlayerAudioPrefs,
+      setPlayerAudioPrefs,
 
       getAlbums,
       getAlbumTracks,
@@ -1847,24 +2897,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       getPlaylists,
       getPlaylistTracks,
       getFavorites,
+      getMusicFolder,
+      playFolderItem,
+      getRadiosAndApps,
+      getBrowseItems,
+      playBrowseItem,
       searchLibrary,
       queueAlbum,
+      playAlbumFromTrack,
       queueArtist,
       queueTrack,
       queuePlaylist,
       playFavorite,
       jumpToQueueIndex,
       removeQueueIndex,
+      moveQueueItem,
+      getQueueSlice,
       clearQueue,
       saveQueueAsPlaylist,
 
       setZoom,
+      toggleMiniPlayer,
+      avrDiscover,
       avrSetPower,
       avrSetVolume,
       avrVolumeStep,
       avrSetMute,
       avrSetInput,
       avrSetSoundMode,
+      avrSetZone2Power,
+      avrSetZone2Volume,
+      avrSetZone2Mute,
+      avrSetZone2Input,
       avrRefresh,
     }),
     [
@@ -1882,15 +2946,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isDiscovering,
       telnetLogs,
       activeView,
+      settingsTab,
+      openSettingsTab,
       webviewSkin,
       setWebviewSkin,
       webviewReloadToken,
       triggerReload,
       avrDrawerOpen,
       queueDrawerOpen,
+      groupDrawerOpen,
+      groupRoomsLeaderId,
+      openGroupRooms,
+      commandPaletteOpen,
+      audioPrefsPlayerId,
+      openAudioPrefs,
+      closeAudioPrefs,
+      pendingArtistFilter,
+      navigateToArtist,
+      clearPendingArtistFilter,
       selectedAlbum,
       demoMode,
       setDemoMode,
+      librarySessionKey,
       isElectron,
       toasts,
       pushToast,
@@ -1911,7 +2988,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setRepeat,
       syncPlayers,
       unsyncPlayer,
+      groupAllRooms,
+      ungroupAllRooms,
+      setGroupVolumes,
+      saveRoomPreset,
+      deleteRoomPreset,
+      applyRoomPreset,
       renamePlayer,
+      triggerRescan,
+      setSleepTimer,
+      getPlayerAudioPrefs,
+      setPlayerAudioPrefs,
       getAlbums,
       getAlbumTracks,
       getArtists,
@@ -1919,23 +3006,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       getPlaylists,
       getPlaylistTracks,
       getFavorites,
+      getMusicFolder,
+      playFolderItem,
+      getRadiosAndApps,
+      getBrowseItems,
+      playBrowseItem,
       searchLibrary,
       queueAlbum,
+      playAlbumFromTrack,
       queueArtist,
       queueTrack,
       queuePlaylist,
       playFavorite,
       jumpToQueueIndex,
       removeQueueIndex,
+      moveQueueItem,
+      getQueueSlice,
       clearQueue,
       saveQueueAsPlaylist,
       setZoom,
+      toggleMiniPlayer,
+      avrDiscover,
       avrSetPower,
       avrSetVolume,
       avrVolumeStep,
       avrSetMute,
       avrSetInput,
       avrSetSoundMode,
+      avrSetZone2Power,
+      avrSetZone2Volume,
+      avrSetZone2Mute,
+      avrSetZone2Input,
       avrRefresh,
     ],
   );

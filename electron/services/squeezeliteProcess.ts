@@ -262,6 +262,8 @@ export class SqueezeliteManager extends EventEmitter {
   private restartTimer: NodeJS.Timeout | null = null;
   private healthyTimer: NodeJS.Timeout | null = null;
   private logEmitTimer: NodeJS.Timeout | null = null;
+  private restartInFlight: Promise<SqueezeliteStatus> | null = null;
+  private lastRestartCompletedAt = 0;
 
   constructor(options?: SqueezeliteManagerOptions) {
     super();
@@ -502,9 +504,34 @@ export class SqueezeliteManager extends EventEmitter {
   }
 
   public async restart(): Promise<SqueezeliteStatus> {
-    await this.stop();
-    this.restartCount = 0;
-    return this.start();
+    if (this.restartInFlight) {
+      return this.restartInFlight;
+    }
+    // Coalesce back-to-back restart triggers (e.g. Settings save + explicit restart button)
+    if (
+      this.state === 'running' &&
+      this.lastRestartCompletedAt > 0 &&
+      Date.now() - this.lastRestartCompletedAt < 650
+    ) {
+      return this.getStatus();
+    }
+
+    const op = (async () => {
+      await this.stop();
+      this.restartCount = 0;
+      const status = await this.start();
+      this.lastRestartCompletedAt = Date.now();
+      return status;
+    })();
+
+    this.restartInFlight = op;
+    try {
+      return await op;
+    } finally {
+      if (this.restartInFlight === op) {
+        this.restartInFlight = null;
+      }
+    }
   }
 
   public async dispose(): Promise<void> {

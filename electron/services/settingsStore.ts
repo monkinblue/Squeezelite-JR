@@ -8,6 +8,7 @@ import {
   DEFAULT_APP_SETTINGS,
   type AppSettings,
   type DeepPartial,
+  type RoomPreset,
 } from '../../src/shared/types';
 
 export interface SettingsStoreOptions {
@@ -48,13 +49,60 @@ function isEncryptedField(value: unknown): value is EncryptedField {
   );
 }
 
+function sanitizeRoomPresets(value: unknown): RoomPreset[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const result: RoomPreset[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const leaderId = typeof item.leaderId === 'string' ? item.leaderId.trim() : '';
+    const rawMembers = Array.isArray(item.memberIds) ? item.memberIds : [];
+    const memberIds = Array.from(
+      new Set(
+        rawMembers
+          .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          .map((m) => m.trim()),
+      ),
+    );
+    if (!id || !name || !leaderId) continue;
+    if (!memberIds.includes(leaderId)) {
+      memberIds.unshift(leaderId);
+    }
+    const createdAt =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+        ? item.createdAt
+        : Date.now();
+    result.push({ id, name, leaderId, memberIds, createdAt });
+  }
+  return result;
+}
+
+function cloneRoomPresets(presets: RoomPreset[] | undefined): RoomPreset[] {
+  if (!Array.isArray(presets)) {
+    return [];
+  }
+  return presets.map((preset) => ({
+    ...preset,
+    memberIds: [...preset.memberIds],
+  }));
+}
+
 function cloneSettings(settings: AppSettings): AppSettings {
   return {
     lms: { ...settings.lms },
     squeezelite: { ...settings.squeezelite },
     avr: { ...settings.avr },
     wol: { ...settings.wol },
-    windows: { ...settings.windows },
+    windows: {
+      ...settings.windows,
+      ...(settings.windows.windowBounds
+        ? { windowBounds: { ...settings.windows.windowBounds } }
+        : {}),
+    },
+    roomPresets: cloneRoomPresets(settings.roomPresets),
   };
 }
 
@@ -113,6 +161,10 @@ export function deepMergeSettings(
     avr: mergeSection(next.avr, patch.avr),
     wol: mergeSection(next.wol, patch.wol),
     windows: mergeSection(next.windows, patch.windows),
+    roomPresets:
+      patch.roomPresets !== undefined
+        ? sanitizeRoomPresets(patch.roomPresets)
+        : next.roomPresets,
   };
 }
 
@@ -316,6 +368,10 @@ export class SettingsStore extends EventEmitter {
 
     if (isPlainObject(rawDisk.windows)) {
       patch.windows = { ...rawDisk.windows } as DeepPartial<AppSettings['windows']>;
+    }
+
+    if (Array.isArray(rawDisk.roomPresets)) {
+      patch.roomPresets = sanitizeRoomPresets(rawDisk.roomPresets);
     }
 
     return patch;

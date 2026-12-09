@@ -21,17 +21,22 @@ function buildFallbackWebviewUrl(
   port: number,
   useHttps: boolean,
   skin: WebviewSkin,
+  activePlayerId?: string | null,
 ): string | null {
   const trimmed = host.trim();
   if (!trimmed) return null;
   const protocol = useHttps ? 'https' : 'http';
-  const suffix = skin === 'material' ? '/material/' : '/';
-  return `${protocol}://${trimmed}:${port || 9000}${suffix}`;
+  if (skin === 'classic') {
+    return `${protocol}://${trimmed}:${port || 9000}/`;
+  }
+  const playerParam = activePlayerId ? `?player=${encodeURIComponent(activePlayerId)}` : '';
+  return `${protocol}://${trimmed}:${port || 9000}/material/${playerParam}`;
 }
 
 export const EmbeddedWebview: React.FC = () => {
   const {
     connection,
+    activePlayerId,
     settings,
     webviewSkin,
     setWebviewSkin,
@@ -98,6 +103,7 @@ export const EmbeddedWebview: React.FC = () => {
         activePort,
         activeHttps,
         webviewSkin,
+        activePlayerId,
       );
       if (!cancelled) {
         setResolvedUrl(fallback);
@@ -114,6 +120,7 @@ export const EmbeddedWebview: React.FC = () => {
     demoMode,
     isElectron,
     webviewSkin,
+    activePlayerId,
     connection.status,
     connection.host,
     connection.httpPort,

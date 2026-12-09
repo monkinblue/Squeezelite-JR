@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Calendar,
   ChevronRight,
   Clock,
   Disc3,
+  FileAudio,
   Folder,
+  FolderOpen,
+  Globe,
   Heart,
+  ListEnd,
   ListMusic,
   ListPlus,
   Loader2,
@@ -28,12 +33,64 @@ import type {
   LmsAlbum,
   LmsArtist,
   LmsFavorite,
+  LmsFolderItem,
   LmsGenre,
+  LmsRadioOrApp,
   LmsSearchResults,
+  LmsTrack,
 } from '@shared/types';
 import { useApp } from '../context/AppContext';
+import { useContextMenu } from '../components/ContextMenu';
 
-type LibrarySubTab = 'albums' | 'artists' | 'genres' | 'favorites';
+type LibrarySubTab = 'albums' | 'artists' | 'genres' | 'favorites' | 'folders' | 'radios';
+
+type DecadeFilter = 'all' | '2020s' | '2010s' | '2000s' | '1990s' | '1980s' | '1970s' | 'classic';
+
+const DECADE_OPTIONS: ReadonlyArray<{ value: DecadeFilter; label: string }> = [
+  { value: 'all', label: 'All Years' },
+  { value: '2020s', label: '2020s' },
+  { value: '2010s', label: '2010s' },
+  { value: '2000s', label: '2000s' },
+  { value: '1990s', label: '1990s' },
+  { value: '1980s', label: '1980s' },
+  { value: '1970s', label: '1970s' },
+  { value: 'classic', label: 'Pre-1970' },
+];
+
+const ALPHA_LETTERS = [
+  'ALL',
+  '#',
+  ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
+] as const;
+
+function matchesDecade(year: number | undefined, decade: DecadeFilter): boolean {
+  if (decade === 'all') return true;
+  if (!year || year <= 0) return false;
+  switch (decade) {
+    case '2020s':
+      return year >= 2020 && year <= 2029;
+    case '2010s':
+      return year >= 2010 && year <= 2019;
+    case '2000s':
+      return year >= 2000 && year <= 2009;
+    case '1990s':
+      return year >= 1990 && year <= 1999;
+    case '1980s':
+      return year >= 1980 && year <= 1989;
+    case '1970s':
+      return year >= 1970 && year <= 1979;
+    case 'classic':
+      return year < 1970;
+    default:
+      return true;
+  }
+}
+
+function getAlphaBucket(text: string): string {
+  const cleaned = text.trim().replace(/^(the|a|an)\s+/i, '');
+  const ch = (cleaned[0] || '').toUpperCase();
+  return ch >= 'A' && ch <= 'Z' ? ch : '#';
+}
 
 interface ActiveFilter {
   type: 'artist' | 'genre';
@@ -115,14 +172,23 @@ interface AlbumCardProps {
   onOpen: (album: LmsAlbum) => void;
   onPlay: (albumId: string) => void;
   onQueue: (albumId: string) => void;
+  onContextMenu?: (event: React.MouseEvent, album: LmsAlbum) => void;
 }
 
-function AlbumCard({ album, index, onOpen, onPlay, onQueue }: AlbumCardProps): React.JSX.Element {
+function AlbumCard({
+  album,
+  index,
+  onOpen,
+  onPlay,
+  onQueue,
+  onContextMenu,
+}: AlbumCardProps): React.JSX.Element {
   const [imgError, setImgError] = useState(false);
   const deferredClass = index >= 16 ? 'album-card-deferred' : '';
 
   return (
     <article
+      onContextMenu={onContextMenu ? (e) => onContextMenu(e, album) : undefined}
       className={`${deferredClass} group relative flex flex-col rounded-xl border border-white/[0.06] bg-[#121215] p-3.5 transition-all duration-200 hover:-translate-y-0.5 hover:border-white/[0.14] hover:bg-[#18181c] hover:shadow-xl hover:shadow-black/40`}
     >
       <div className="relative mb-3 aspect-square w-full overflow-hidden rounded-lg bg-zinc-900 shadow-lg ring-1 ring-white/[0.06]">
@@ -195,6 +261,7 @@ export function LibraryView(): React.JSX.Element {
     connection,
     demoMode,
     setDemoMode,
+    librarySessionKey,
     discoveredServers,
     isDiscovering,
     discoverServers,
@@ -202,10 +269,17 @@ export function LibraryView(): React.JSX.Element {
     settings,
     setActiveView,
     setSelectedAlbum,
+    pendingArtistFilter,
+    clearPendingArtistFilter,
     getAlbums,
     getArtists,
     getGenres,
     getFavorites,
+    getMusicFolder,
+    playFolderItem,
+    getRadiosAndApps,
+    getBrowseItems,
+    playBrowseItem,
     searchLibrary,
     queueAlbum,
     queueArtist,
@@ -217,9 +291,13 @@ export function LibraryView(): React.JSX.Element {
 
   const searchInputId = useId();
   const sortSelectId = useId();
+  const decadeSelectId = useId();
+  const artistFilterId = useId();
+  const genreFilterId = useId();
   const manualHostId = useId();
   const manualHttpPortId = useId();
   const manualCliPortId = useId();
+  const { openContextMenu } = useContextMenu();
 
   // Manual connect onboarding form
   const [manualHost, setManualHost] = useState(settings.lms.host || '');
@@ -239,21 +317,26 @@ export function LibraryView(): React.JSX.Element {
   const [albumSort, setAlbumSort] = useState<AlbumSortOption>('album');
   const [activeFilter, setActiveFilter] = useState<ActiveFilter | null>(null);
 
-  // Albums data
+  // Albums data + discovery filters
   const [albums, setAlbums] = useState<LmsAlbum[]>([]);
   const [albumTotal, setAlbumTotal] = useState(0);
   const [albumsLoading, setAlbumsLoading] = useState(false);
   const [albumsLoadingMore, setAlbumsLoadingMore] = useState(false);
+  const [newMusicAlbums, setNewMusicAlbums] = useState<LmsAlbum[]>([]);
+  const [decadeFilter, setDecadeFilter] = useState<DecadeFilter>('all');
+  const [alphaFilter, setAlphaFilter] = useState<string>('ALL');
 
-  // Artists data
+  // Artists data + local instant filter
   const [artists, setArtists] = useState<LmsArtist[]>([]);
   const [artistTotal, setArtistTotal] = useState(0);
   const [artistsLoading, setArtistsLoading] = useState(false);
   const [artistsLoadingMore, setArtistsLoadingMore] = useState(false);
+  const [artistFilterInput, setArtistFilterInput] = useState('');
 
-  // Genres data
+  // Genres data + local instant filter
   const [genres, setGenres] = useState<LmsGenre[]>([]);
   const [genresLoading, setGenresLoading] = useState(false);
+  const [genreFilterInput, setGenreFilterInput] = useState('');
 
   // Favorites data & folder stack
   const [favorites, setFavorites] = useState<LmsFavorite[]>([]);
@@ -262,18 +345,48 @@ export function LibraryView(): React.JSX.Element {
     { id: undefined, name: 'Favorites' },
   ]);
 
+  // Music Folders browser state
+  const [folderItems, setFolderItems] = useState<LmsFolderItem[]>([]);
+  const [foldersLoading, setFoldersLoading] = useState(false);
+  const [folderBreadcrumbs, setFolderBreadcrumbs] = useState<FavoriteBreadcrumb[]>([
+    { id: undefined, name: 'Music Folder' },
+  ]);
+
+  // Internet Radio & LMS Apps browser state
+  const [radiosAndApps, setRadiosAndApps] = useState<LmsRadioOrApp[]>([]);
+  const [activeBrowseApp, setActiveBrowseApp] = useState<LmsRadioOrApp | null>(null);
+  const [browseItems, setBrowseItems] = useState<LmsRadioOrApp[]>([]);
+  const [radiosLoading, setRadiosLoading] = useState(false);
+  const [browseBreadcrumbs, setBrowseBreadcrumbs] = useState<FavoriteBreadcrumb[]>([]);
+
   // Search state
   const [searchInput, setSearchInput] = useState('');
   const [searchResults, setSearchResults] = useState<LmsSearchResults | null>(null);
   const [searching, setSearching] = useState(false);
+
+  // Monotonic sequence counters prevent stale Demo/previous-server responses from overwriting live data
+  const albumsSeqRef = useRef(0);
+  const newMusicSeqRef = useRef(0);
+  const artistsSeqRef = useRef(0);
+  const genresSeqRef = useRef(0);
+  const favoritesSeqRef = useRef(0);
+  const foldersSeqRef = useRef(0);
+  const radiosSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
 
   const greeting = useMemo(() => getTimeGreeting(), []);
 
-  // Load Albums (first page whenever filter/sort/ready changes)
+  // Load Albums (first page or pagination)
   const fetchAlbumsPage = useCallback(
-    async (start: number, append: boolean) => {
+    async (
+      start: number,
+      append: boolean,
+      overrideFilter?: ActiveFilter | null,
+    ) => {
       if (!isReady) return;
+      const filterToUse = overrideFilter !== undefined ? overrideFilter : activeFilter;
+      const seq = ++albumsSeqRef.current;
+
       if (append) {
         setAlbumsLoadingMore(true);
       } else {
@@ -284,34 +397,34 @@ export function LibraryView(): React.JSX.Element {
           start,
           limit: ALBUM_PAGE_SIZE,
           sort: albumSort,
-          artistId: activeFilter?.type === 'artist' ? activeFilter.id : undefined,
-          genreId: activeFilter?.type === 'genre' ? activeFilter.id : undefined,
+          artistId: filterToUse?.type === 'artist' ? filterToUse.id : undefined,
+          genreId: filterToUse?.type === 'genre' ? filterToUse.id : undefined,
         });
+        if (albumsSeqRef.current !== seq) return;
         setAlbumTotal(res.total);
         setAlbums((prev) => (append ? [...prev, ...res.items] : res.items));
       } catch {
+        if (albumsSeqRef.current !== seq) return;
         if (!append) {
           setAlbums([]);
           setAlbumTotal(0);
         }
       } finally {
-        setAlbumsLoading(false);
-        setAlbumsLoadingMore(false);
+        if (albumsSeqRef.current === seq) {
+          setAlbumsLoading(false);
+          setAlbumsLoadingMore(false);
+        }
       }
     },
     [isReady, getAlbums, albumSort, activeFilter]
   );
 
-  useEffect(() => {
-    if (isReady && subTab === 'albums') {
-      void fetchAlbumsPage(0, false);
-    }
-  }, [isReady, subTab, fetchAlbumsPage]);
-
   // Load Artists
   const fetchArtistsPage = useCallback(
     async (start: number, append: boolean) => {
       if (!isReady) return;
+      const seq = ++artistsSeqRef.current;
+
       if (append) {
         setArtistsLoadingMore(true);
       } else {
@@ -319,70 +432,282 @@ export function LibraryView(): React.JSX.Element {
       }
       try {
         const res = await getArtists(start, ARTIST_PAGE_SIZE);
+        if (artistsSeqRef.current !== seq) return;
         setArtistTotal(res.total);
         setArtists((prev) => (append ? [...prev, ...res.items] : res.items));
       } catch {
+        if (artistsSeqRef.current !== seq) return;
         if (!append) {
           setArtists([]);
           setArtistTotal(0);
         }
       } finally {
-        setArtistsLoading(false);
-        setArtistsLoadingMore(false);
+        if (artistsSeqRef.current === seq) {
+          setArtistsLoading(false);
+          setArtistsLoadingMore(false);
+        }
       }
     },
     [isReady, getArtists]
   );
 
+  const fetchGenresList = useCallback(async () => {
+    if (!isReady) return;
+    const seq = ++genresSeqRef.current;
+    setGenresLoading(true);
+    try {
+      const res = await getGenres(0, 120);
+      if (genresSeqRef.current !== seq) return;
+      setGenres(res.items);
+    } catch {
+      if (genresSeqRef.current !== seq) return;
+      setGenres([]);
+    } finally {
+      if (genresSeqRef.current === seq) {
+        setGenresLoading(false);
+      }
+    }
+  }, [isReady, getGenres]);
+
+  const fetchFavoritesList = useCallback(
+    async (folderId?: string) => {
+      if (!isReady) return;
+      const seq = ++favoritesSeqRef.current;
+      setFavoritesLoading(true);
+      try {
+        const items = await getFavorites(folderId);
+        if (favoritesSeqRef.current !== seq) return;
+        setFavorites(items);
+      } catch {
+        if (favoritesSeqRef.current !== seq) return;
+        setFavorites([]);
+      } finally {
+        if (favoritesSeqRef.current === seq) {
+          setFavoritesLoading(false);
+        }
+      }
+    },
+    [isReady, getFavorites]
+  );
+
+  const fetchNewMusicShelf = useCallback(async () => {
+    if (!isReady) return;
+    const seq = ++newMusicSeqRef.current;
+    try {
+      const res = await getAlbums({ start: 0, limit: 8, sort: 'new' });
+      if (newMusicSeqRef.current === seq) {
+        setNewMusicAlbums(res.items);
+      }
+    } catch {
+      if (newMusicSeqRef.current === seq) {
+        setNewMusicAlbums([]);
+      }
+    }
+  }, [isReady, getAlbums]);
+
+  const fetchMusicFolderList = useCallback(
+    async (folderId?: string) => {
+      if (!isReady) return;
+      const seq = ++foldersSeqRef.current;
+      setFoldersLoading(true);
+      try {
+        const items = await getMusicFolder(folderId);
+        if (foldersSeqRef.current !== seq) return;
+        setFolderItems(items);
+      } catch {
+        if (foldersSeqRef.current !== seq) return;
+        setFolderItems([]);
+      } finally {
+        if (foldersSeqRef.current === seq) {
+          setFoldersLoading(false);
+        }
+      }
+    },
+    [isReady, getMusicFolder],
+  );
+
+  const fetchRadiosRoot = useCallback(async () => {
+    if (!isReady) return;
+    const seq = ++radiosSeqRef.current;
+    setRadiosLoading(true);
+    try {
+      const items = await getRadiosAndApps();
+      if (radiosSeqRef.current !== seq) return;
+      setRadiosAndApps(items);
+    } catch {
+      if (radiosSeqRef.current !== seq) return;
+      setRadiosAndApps([]);
+    } finally {
+      if (radiosSeqRef.current === seq) {
+        setRadiosLoading(false);
+      }
+    }
+  }, [isReady, getRadiosAndApps]);
+
+  const fetchRadioBrowseItems = useCallback(
+    async (cmd: string, itemId?: string) => {
+      if (!isReady) return;
+      const seq = ++radiosSeqRef.current;
+      setRadiosLoading(true);
+      try {
+        const items = await getBrowseItems(cmd, itemId);
+        if (radiosSeqRef.current !== seq) return;
+        setBrowseItems(items);
+      } catch {
+        if (radiosSeqRef.current !== seq) return;
+        setBrowseItems([]);
+      } finally {
+        if (radiosSeqRef.current === seq) {
+          setRadiosLoading(false);
+        }
+      }
+    },
+    [isReady, getBrowseItems],
+  );
+
+  // Reset stale demo/previous-server filters & caches whenever Demo Mode or LMS server session changes,
+  // then immediately re-trigger all library fetches when connected/ready.
+  const prevSessionKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sessionChanged = prevSessionKeyRef.current !== librarySessionKey;
+    prevSessionKeyRef.current = librarySessionKey;
+
+    if (!sessionChanged) return;
+
+    // Invalidate all in-flight requests from the previous mode/server
+    albumsSeqRef.current += 1;
+    newMusicSeqRef.current += 1;
+    artistsSeqRef.current += 1;
+    genresSeqRef.current += 1;
+    favoritesSeqRef.current += 1;
+    foldersSeqRef.current += 1;
+    radiosSeqRef.current += 1;
+    searchSeqRef.current += 1;
+
+    setActiveFilter(null);
+    setDecadeFilter('all');
+    setAlphaFilter('ALL');
+    setArtistFilterInput('');
+    setGenreFilterInput('');
+    setFavoriteBreadcrumbs([{ id: undefined, name: 'Favorites' }]);
+    setFolderBreadcrumbs([{ id: undefined, name: 'Music Folder' }]);
+    setActiveBrowseApp(null);
+    setBrowseBreadcrumbs([]);
+    setBrowseItems([]);
+    setSearchInput('');
+    setSearchResults(null);
+    setSearching(false);
+    setAlbums([]);
+    setNewMusicAlbums([]);
+    setAlbumTotal(0);
+    setArtists([]);
+    setArtistTotal(0);
+    setGenres([]);
+    setFavorites([]);
+    setFolderItems([]);
+    setRadiosAndApps([]);
+
+    if (isReady) {
+      // Re-fetch all core library datasets with cleared demo filters
+      void fetchAlbumsPage(0, false, null);
+      void fetchNewMusicShelf();
+      void fetchArtistsPage(0, false);
+      void fetchGenresList();
+      void fetchFavoritesList(undefined);
+    }
+  }, [
+    librarySessionKey,
+    isReady,
+    fetchAlbumsPage,
+    fetchNewMusicShelf,
+    fetchArtistsPage,
+    fetchGenresList,
+    fetchFavoritesList,
+  ]);
+
+  // Refetch albums when sort, artist/genre filter, or switching back to albums tab changes
+  useEffect(() => {
+    if (isReady && subTab === 'albums') {
+      void fetchAlbumsPage(0, false);
+    }
+  }, [isReady, subTab, albumSort, activeFilter, fetchAlbumsPage]);
+
+  // Refetch artists when switching to artists tab if empty
   useEffect(() => {
     if (isReady && subTab === 'artists') {
       void fetchArtistsPage(0, false);
     }
   }, [isReady, subTab, fetchArtistsPage]);
 
-  // Load Genres
+  // Refetch genres when viewing genres tab
   useEffect(() => {
-    if (!isReady || subTab !== 'genres') return;
-    let cancelled = false;
-    setGenresLoading(true);
-    getGenres(0, 120)
-      .then((res) => {
-        if (!cancelled) {
-          setGenres(res.items);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setGenres([]);
-      })
-      .finally(() => {
-        if (!cancelled) setGenresLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isReady, subTab, getGenres]);
+    if (isReady && subTab === 'genres') {
+      void fetchGenresList();
+    }
+  }, [isReady, subTab, fetchGenresList]);
 
   // Load Favorites for current folder breadcrumb
   const currentFavFolderId = favoriteBreadcrumbs[favoriteBreadcrumbs.length - 1]?.id;
 
   useEffect(() => {
-    if (!isReady || subTab !== 'favorites') return;
-    let cancelled = false;
-    setFavoritesLoading(true);
-    getFavorites(currentFavFolderId)
-      .then((items) => {
-        if (!cancelled) setFavorites(items);
-      })
-      .catch(() => {
-        if (!cancelled) setFavorites([]);
-      })
-      .finally(() => {
-        if (!cancelled) setFavoritesLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isReady, subTab, currentFavFolderId, getFavorites]);
+    if (isReady && subTab === 'favorites') {
+      void fetchFavoritesList(currentFavFolderId);
+    }
+  }, [isReady, subTab, currentFavFolderId, fetchFavoritesList]);
+
+  // Load Music Folder for current breadcrumb
+  const currentMusicFolderId = folderBreadcrumbs[folderBreadcrumbs.length - 1]?.id;
+
+  useEffect(() => {
+    if (isReady && subTab === 'folders') {
+      void fetchMusicFolderList(currentMusicFolderId);
+    }
+  }, [isReady, subTab, currentMusicFolderId, fetchMusicFolderList]);
+
+  // Load Radios & Apps root or active drill-down
+  const currentBrowseItemId = browseBreadcrumbs[browseBreadcrumbs.length - 1]?.id;
+
+  useEffect(() => {
+    if (!isReady || subTab !== 'radios') return;
+    if (!activeBrowseApp) {
+      void fetchRadiosRoot();
+    } else {
+      void fetchRadioBrowseItems(activeBrowseApp.cmd, currentBrowseItemId);
+    }
+  }, [
+    isReady,
+    subTab,
+    activeBrowseApp,
+    currentBrowseItemId,
+    fetchRadiosRoot,
+    fetchRadioBrowseItems,
+  ]);
+
+  // Filtered views for Albums (decade + A-Z), Artists, and Genres
+  const showAlphaStrip = albumSort === 'album' || albumSort === 'artflow';
+
+  const visibleAlbums = useMemo(() => {
+    return albums.filter((album) => {
+      if (!matchesDecade(album.year, decadeFilter)) return false;
+      if (showAlphaStrip && alphaFilter !== 'ALL') {
+        const key = albumSort === 'artflow' ? album.artist || album.title : album.title;
+        if (getAlphaBucket(key) !== alphaFilter) return false;
+      }
+      return true;
+    });
+  }, [albums, decadeFilter, showAlphaStrip, alphaFilter, albumSort]);
+
+  const visibleArtists = useMemo(() => {
+    const q = artistFilterInput.trim().toLowerCase();
+    if (!q) return artists;
+    return artists.filter((a) => a.name.toLowerCase().includes(q));
+  }, [artists, artistFilterInput]);
+
+  const visibleGenres = useMemo(() => {
+    const q = genreFilterInput.trim().toLowerCase();
+    if (!q) return genres;
+    return genres.filter((g) => g.name.toLowerCase().includes(q));
+  }, [genres, genreFilterInput]);
 
   // Debounced unified search
   useEffect(() => {
@@ -450,17 +775,152 @@ export function LibraryView(): React.JSX.Element {
     }
   };
 
-  const drillIntoArtist = (artist: LmsArtist) => {
+  const drillIntoArtist = useCallback((artist: LmsArtist) => {
     setSearchInput('');
+    setDecadeFilter('all');
+    setAlphaFilter('ALL');
     setActiveFilter({ type: 'artist', id: artist.id, name: artist.name });
     setSubTab('albums');
-  };
+  }, []);
 
-  const drillIntoGenre = (genre: LmsGenre) => {
+  const drillIntoGenre = useCallback((genre: LmsGenre) => {
     setSearchInput('');
+    setDecadeFilter('all');
+    setAlphaFilter('ALL');
     setActiveFilter({ type: 'genre', id: genre.id, name: genre.name });
     setSubTab('albums');
-  };
+  }, []);
+
+  // Honor cross-view "Go to Artist" navigation from AlbumDetailModal, PlaylistsView, or CommandPalette
+  useEffect(() => {
+    if (!pendingArtistFilter) return;
+    drillIntoArtist({ id: pendingArtistFilter.id, name: pendingArtistFilter.name });
+    clearPendingArtistFilter();
+  }, [pendingArtistFilter, drillIntoArtist, clearPendingArtistFilter]);
+
+  const handleAlbumContextMenu = useCallback(
+    (event: React.MouseEvent, album: LmsAlbum) => {
+      openContextMenu(
+        event,
+        [
+          {
+            id: 'open-album',
+            label: 'Open Album',
+            icon: <Disc3 className="h-3.5 w-3.5" />,
+            onSelect: () => setSelectedAlbum(album),
+          },
+          {
+            id: 'play-now',
+            label: 'Play Now',
+            icon: <Play className="h-3.5 w-3.5 text-[#1ed760]" />,
+            onSelect: () => void queueAlbum(album.id, 'load'),
+          },
+          {
+            id: 'play-next',
+            label: 'Play Next',
+            icon: <ListEnd className="h-3.5 w-3.5" />,
+            onSelect: () => void queueAlbum(album.id, 'insert'),
+          },
+          {
+            id: 'add-queue',
+            label: 'Add to Queue',
+            icon: <ListPlus className="h-3.5 w-3.5" />,
+            onSelect: () => void queueAlbum(album.id, 'add'),
+          },
+          ...(album.artistId
+            ? [
+                {
+                  id: 'go-artist',
+                  label: `Go to Artist (${album.artist})`,
+                  icon: <Mic2 className="h-3.5 w-3.5" />,
+                  dividerBefore: true,
+                  onSelect: () => drillIntoArtist({ id: album.artistId!, name: album.artist }),
+                },
+              ]
+            : []),
+        ],
+        album.title,
+      );
+    },
+    [openContextMenu, setSelectedAlbum, queueAlbum, drillIntoArtist],
+  );
+
+  const handleArtistContextMenu = useCallback(
+    (event: React.MouseEvent, artist: LmsArtist) => {
+      openContextMenu(
+        event,
+        [
+          {
+            id: 'view-albums',
+            label: 'View Albums',
+            icon: <Disc3 className="h-3.5 w-3.5" />,
+            onSelect: () => drillIntoArtist(artist),
+          },
+          {
+            id: 'play-artist',
+            label: 'Play All Tracks',
+            icon: <Play className="h-3.5 w-3.5 text-[#1ed760]" />,
+            onSelect: () => void queueArtist(artist.id, 'load'),
+          },
+          {
+            id: 'play-artist-next',
+            label: 'Play Next',
+            icon: <ListEnd className="h-3.5 w-3.5" />,
+            onSelect: () => void queueArtist(artist.id, 'insert'),
+          },
+          {
+            id: 'add-artist-queue',
+            label: 'Add to Queue',
+            icon: <ListPlus className="h-3.5 w-3.5" />,
+            onSelect: () => void queueArtist(artist.id, 'add'),
+          },
+        ],
+        artist.name,
+      );
+    },
+    [openContextMenu, drillIntoArtist, queueArtist],
+  );
+
+  const handleTrackContextMenu = useCallback(
+    (event: React.MouseEvent, track: LmsTrack) => {
+      openContextMenu(
+        event,
+        [
+          {
+            id: 'play-now',
+            label: 'Play Now',
+            icon: <Play className="h-3.5 w-3.5 text-[#1ed760]" />,
+            onSelect: () => void queueTrack(track.id, 'load'),
+          },
+          {
+            id: 'play-next',
+            label: 'Play Next',
+            icon: <ListEnd className="h-3.5 w-3.5" />,
+            onSelect: () => void queueTrack(track.id, 'insert'),
+          },
+          {
+            id: 'add-queue',
+            label: 'Add to Queue',
+            icon: <Plus className="h-3.5 w-3.5" />,
+            onSelect: () => void queueTrack(track.id, 'add'),
+          },
+          ...(track.artistId
+            ? [
+                {
+                  id: 'go-artist',
+                  label: `Go to Artist (${track.artist})`,
+                  icon: <Mic2 className="h-3.5 w-3.5" />,
+                  dividerBefore: true,
+                  onSelect: () => drillIntoArtist({ id: track.artistId!, name: track.artist }),
+                },
+              ]
+            : []),
+        ],
+        track.title,
+      );
+    },
+    [openContextMenu, queueTrack, drillIntoArtist],
+  );
 
   // ============================================================================
   // DISCONNECTED ONBOARDING HERO
@@ -772,6 +1232,8 @@ export function LibraryView(): React.JSX.Element {
                 { id: 'artists', label: 'Artists', icon: Mic2 },
                 { id: 'genres', label: 'Genres', icon: Music2 },
                 { id: 'favorites', label: 'Favorites', icon: Heart },
+                { id: 'folders', label: 'Folders', icon: FolderOpen },
+                { id: 'radios', label: 'Radio & Apps', icon: Globe },
               ] as const
             ).map(({ id, label, icon: Icon }) => {
               const active = !isSearchingMode && subTab === id;
@@ -886,6 +1348,7 @@ export function LibraryView(): React.JSX.Element {
                           onOpen={setSelectedAlbum}
                           onPlay={(id) => void queueAlbum(id, 'load')}
                           onQueue={(id) => void queueAlbum(id, 'add')}
+                          onContextMenu={handleAlbumContextMenu}
                         />
                       ))}
                     </div>
@@ -908,6 +1371,7 @@ export function LibraryView(): React.JSX.Element {
                         return (
                           <div
                             key={artist.id}
+                            onContextMenu={(e) => handleArtistContextMenu(e, artist)}
                             className="inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#121215] py-1.5 pl-2 pr-2.5 transition hover:border-white/[0.18] hover:bg-[#18181c]"
                           >
                             <button
@@ -987,6 +1451,7 @@ export function LibraryView(): React.JSX.Element {
                             return (
                               <tr
                                 key={`${track.id}-${idx}`}
+                                onContextMenu={(e) => handleTrackContextMenu(e, track)}
                                 className={`group transition-colors ${
                                   isCurrent ? 'bg-[#1db954]/[0.08]' : 'hover:bg-[#18181c]'
                                 }`}
@@ -1099,8 +1564,77 @@ export function LibraryView(): React.JSX.Element {
         {/* ALBUMS TAB                                                       */}
         {/* ================================================================ */}
         {!isSearchingMode && subTab === 'albums' ? (
-          <div className="space-y-5">
-            {/* Toolbar: Active Filter Breadcrumb + Sort Selector */}
+          <div className="space-y-6">
+            {/* New Music / Recently Added Shelf */}
+            {!activeFilter &&
+            decadeFilter === 'all' &&
+            alphaFilter === 'ALL' &&
+            newMusicAlbums.length > 0 ? (
+              <section aria-label="Recently added albums" className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-[0.12em] text-zinc-300">
+                    <Sparkles className="h-3.5 w-3.5 text-[#1ed760]" aria-hidden="true" />
+                    Recently Added &amp; New Music
+                  </h2>
+                  {albumSort !== 'new' ? (
+                    <button
+                      type="button"
+                      onClick={() => setAlbumSort('new')}
+                      className="text-xs font-semibold text-zinc-400 transition hover:text-[#1ed760]"
+                    >
+                      View all newest
+                    </button>
+                  ) : null}
+                </div>
+                <div className="studio-scroll flex gap-3.5 overflow-x-auto pb-2">
+                  {newMusicAlbums.map((album) => (
+                    <div
+                      key={`new-${album.id}`}
+                      onContextMenu={(e) => handleAlbumContextMenu(e, album)}
+                      className="group relative flex w-40 shrink-0 flex-col rounded-xl border border-white/[0.06] bg-[#121215] p-2.5 transition hover:border-white/[0.15] hover:bg-[#18181c]"
+                    >
+                      <div className="relative mb-2 aspect-square w-full overflow-hidden rounded-lg bg-zinc-900 ring-1 ring-white/[0.06]">
+                        {album.artworkUrl ? (
+                          <img
+                            src={album.artworkUrl}
+                            alt={`${album.title} cover`}
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                            <Disc3 className="h-9 w-9 opacity-60" aria-hidden="true" />
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void queueAlbum(album.id, 'load');
+                          }}
+                          aria-label={`Play ${album.title}`}
+                          className="absolute bottom-2 right-2 z-20 inline-flex h-8 w-8 items-center justify-center rounded-full bg-[#1db954] text-black opacity-0 shadow-lg transition hover:scale-105 hover:bg-[#1ed760] focus-visible:opacity-100 group-hover:opacity-100"
+                        >
+                          <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAlbum(album)}
+                        className="truncate text-left text-xs font-semibold text-zinc-100 before:absolute before:inset-0 before:z-10 before:rounded-xl group-hover:text-white"
+                      >
+                        {album.title}
+                      </button>
+                      <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+                        {album.artist || 'Unknown Artist'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {/* Toolbar: Active Filter Breadcrumb + Decade Filter + Sort Selector */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 {activeFilter ? (
@@ -1133,31 +1667,84 @@ export function LibraryView(): React.JSX.Element {
                     Albums
                     {albumTotal > 0 ? (
                       <span className="ml-2 text-xs font-normal tabular-nums text-zinc-400">
-                        ({albums.length.toLocaleString()} of {albumTotal.toLocaleString()})
+                        {decadeFilter !== 'all' || (showAlphaStrip && alphaFilter !== 'ALL')
+                          ? `(${visibleAlbums.length.toLocaleString()} shown · ${albums.length.toLocaleString()} of ${albumTotal.toLocaleString()} loaded)`
+                          : `(${albums.length.toLocaleString()} of ${albumTotal.toLocaleString()})`}
                       </span>
                     ) : null}
                   </h2>
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
-                <label htmlFor={sortSelectId} className="text-xs font-medium text-zinc-400">
-                  Sort by
-                </label>
-                <select
-                  id={sortSelectId}
-                  value={albumSort}
-                  onChange={(e) => setAlbumSort(e.target.value as AlbumSortOption)}
-                  className="rounded-lg border border-white/[0.1] bg-[#18181c] px-3 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#1db954] focus:outline-none"
-                >
-                  {SORT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-1.5">
+                  <Calendar className="h-3.5 w-3.5 text-zinc-500" aria-hidden="true" />
+                  <label htmlFor={decadeSelectId} className="visually-hidden">
+                    Filter by decade
+                  </label>
+                  <select
+                    id={decadeSelectId}
+                    value={decadeFilter}
+                    onChange={(e) => setDecadeFilter(e.target.value as DecadeFilter)}
+                    className="rounded-lg border border-white/[0.1] bg-[#18181c] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#1db954] focus:outline-none"
+                  >
+                    {DECADE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor={sortSelectId} className="text-xs font-medium text-zinc-400">
+                    Sort by
+                  </label>
+                  <select
+                    id={sortSelectId}
+                    value={albumSort}
+                    onChange={(e) => {
+                      setAlbumSort(e.target.value as AlbumSortOption);
+                      setAlphaFilter('ALL');
+                    }}
+                    className="rounded-lg border border-white/[0.1] bg-[#18181c] px-3 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#1db954] focus:outline-none"
+                  >
+                    {SORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
+
+            {/* A–Z Quick-Jump Index */}
+            {showAlphaStrip && albums.length > 0 ? (
+              <nav
+                aria-label="Filter albums alphabetically"
+                className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.06] bg-[#121215] px-2.5 py-1.5"
+              >
+                {ALPHA_LETTERS.map((letter) => {
+                  const active = alphaFilter === letter;
+                  return (
+                    <button
+                      key={letter}
+                      type="button"
+                      onClick={() => setAlphaFilter(letter)}
+                      aria-pressed={active}
+                      className={`min-w-[24px] rounded-md px-1.5 py-0.5 text-[11px] font-bold transition ${
+                        active
+                          ? 'bg-[#1db954] text-black shadow-sm'
+                          : 'text-zinc-400 hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      {letter === 'ALL' ? 'All' : letter}
+                    </button>
+                  );
+                })}
+              </nav>
+            ) : null}
 
             {albumsLoading ? (
               <div
@@ -1176,20 +1763,32 @@ export function LibraryView(): React.JSX.Element {
                   </div>
                 ))}
               </div>
-            ) : albums.length === 0 ? (
+            ) : visibleAlbums.length === 0 ? (
               <div className="rounded-2xl border border-white/[0.08] bg-[#121215] px-6 py-16 text-center">
                 <Disc3 className="mx-auto mb-3 h-10 w-10 text-zinc-600" aria-hidden="true" />
                 <p className="text-sm font-semibold text-zinc-200">No albums found</p>
                 <p className="mt-1 text-xs text-zinc-500">
-                  {activeFilter
-                    ? 'Try clearing the current filter to browse your full library.'
+                  {activeFilter || decadeFilter !== 'all' || alphaFilter !== 'ALL'
+                    ? 'Try clearing the decade, letter, or artist/genre filter — or load more albums.'
                     : 'Ensure your Lyrion Music Server library scan has completed.'}
                 </p>
+                {decadeFilter !== 'all' || alphaFilter !== 'ALL' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDecadeFilter('all');
+                      setAlphaFilter('ALL');
+                    }}
+                    className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-4 py-1.5 text-xs font-semibold text-zinc-100 hover:bg-white/[0.12]"
+                  >
+                    Reset Decade &amp; Letter Filters
+                  </button>
+                ) : null}
               </div>
             ) : (
               <>
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(175px,1fr))] gap-5">
-                  {albums.map((album, idx) => (
+                  {visibleAlbums.map((album, idx) => (
                     <AlbumCard
                       key={album.id}
                       album={album}
@@ -1197,6 +1796,7 @@ export function LibraryView(): React.JSX.Element {
                       onOpen={setSelectedAlbum}
                       onPlay={(id) => void queueAlbum(id, 'load')}
                       onQueue={(id) => void queueAlbum(id, 'add')}
+                      onContextMenu={handleAlbumContextMenu}
                     />
                   ))}
                 </div>
@@ -1226,14 +1826,46 @@ export function LibraryView(): React.JSX.Element {
         {/* ================================================================ */}
         {!isSearchingMode && subTab === 'artists' ? (
           <div className="space-y-5">
-            <h2 className="text-base font-bold text-white">
-              Artists
-              {artistTotal > 0 ? (
-                <span className="ml-2 text-xs font-normal tabular-nums text-zinc-400">
-                  ({artists.length.toLocaleString()} of {artistTotal.toLocaleString()})
-                </span>
-              ) : null}
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-base font-bold text-white">
+                Artists
+                {artistTotal > 0 ? (
+                  <span className="ml-2 text-xs font-normal tabular-nums text-zinc-400">
+                    {artistFilterInput.trim()
+                      ? `(${visibleArtists.length.toLocaleString()} matching · ${artists.length.toLocaleString()} of ${artistTotal.toLocaleString()})`
+                      : `(${artists.length.toLocaleString()} of ${artistTotal.toLocaleString()})`}
+                  </span>
+                ) : null}
+              </h2>
+
+              <div className="relative w-full sm:w-64">
+                <label htmlFor={artistFilterId} className="visually-hidden">
+                  Filter artists by name
+                </label>
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
+                  aria-hidden="true"
+                />
+                <input
+                  id={artistFilterId}
+                  type="search"
+                  value={artistFilterInput}
+                  onChange={(e) => setArtistFilterInput(e.target.value)}
+                  placeholder="Filter artists..."
+                  className="w-full rounded-full border border-white/[0.1] bg-[#18181c] py-1.5 pl-8 pr-7 text-xs text-white placeholder:text-zinc-500 focus:border-[#1db954] focus:outline-none"
+                />
+                {artistFilterInput ? (
+                  <button
+                    type="button"
+                    onClick={() => setArtistFilterInput('')}
+                    aria-label="Clear artist filter"
+                    className="absolute right-2 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded-full text-zinc-400 hover:text-white"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
 
             {artistsLoading ? (
               <div
@@ -1251,18 +1883,21 @@ export function LibraryView(): React.JSX.Element {
                   </div>
                 ))}
               </div>
-            ) : artists.length === 0 ? (
+            ) : visibleArtists.length === 0 ? (
               <div className="rounded-2xl border border-white/[0.08] bg-[#121215] py-16 text-center text-sm text-zinc-400">
-                No artists available.
+                {artistFilterInput.trim()
+                  ? `No loaded artists match "${artistFilterInput.trim()}".`
+                  : 'No artists available.'}
               </div>
             ) : (
               <>
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-4">
-                  {artists.map((artist, idx) => {
+                  {visibleArtists.map((artist, idx) => {
                     const grad = AVATAR_GRADIENTS[hashString(artist.name) % AVATAR_GRADIENTS.length];
                     return (
                       <article
                         key={artist.id}
+                        onContextMenu={(e) => handleArtistContextMenu(e, artist)}
                         className={`${
                           idx >= 16 ? 'album-card-deferred' : ''
                         } group relative flex flex-col items-center rounded-xl border border-white/[0.06] bg-[#121215] p-4 text-center transition hover:-translate-y-0.5 hover:border-white/[0.14] hover:bg-[#18181c]`}
@@ -1331,7 +1966,44 @@ export function LibraryView(): React.JSX.Element {
         {/* ================================================================ */}
         {!isSearchingMode && subTab === 'genres' ? (
           <div className="space-y-5">
-            <h2 className="text-base font-bold text-white">Browse by Genre</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-base font-bold text-white">
+                Browse by Genre
+                {genres.length > 0 ? (
+                  <span className="ml-2 text-xs font-normal tabular-nums text-zinc-400">
+                    ({visibleGenres.length} of {genres.length})
+                  </span>
+                ) : null}
+              </h2>
+
+              <div className="relative w-full sm:w-64">
+                <label htmlFor={genreFilterId} className="visually-hidden">
+                  Filter genres by name
+                </label>
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
+                  aria-hidden="true"
+                />
+                <input
+                  id={genreFilterId}
+                  type="search"
+                  value={genreFilterInput}
+                  onChange={(e) => setGenreFilterInput(e.target.value)}
+                  placeholder="Filter genres..."
+                  className="w-full rounded-full border border-white/[0.1] bg-[#18181c] py-1.5 pl-8 pr-7 text-xs text-white placeholder:text-zinc-500 focus:border-[#1db954] focus:outline-none"
+                />
+                {genreFilterInput ? (
+                  <button
+                    type="button"
+                    onClick={() => setGenreFilterInput('')}
+                    aria-label="Clear genre filter"
+                    className="absolute right-2 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded-full text-zinc-400 hover:text-white"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
 
             {genresLoading ? (
               <div
@@ -1343,13 +2015,15 @@ export function LibraryView(): React.JSX.Element {
                   <div key={idx} className="h-28 rounded-xl bg-white/[0.06] animate-pulse" />
                 ))}
               </div>
-            ) : genres.length === 0 ? (
+            ) : visibleGenres.length === 0 ? (
               <div className="rounded-2xl border border-white/[0.08] bg-[#121215] py-16 text-center text-sm text-zinc-400">
-                No genres found in this library.
+                {genreFilterInput.trim()
+                  ? `No genres match "${genreFilterInput.trim()}".`
+                  : 'No genres found in this library.'}
               </div>
             ) : (
               <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-4">
-                {genres.map((genre) => {
+                {visibleGenres.map((genre) => {
                   const gradient =
                     GENRE_GRADIENTS[hashString(genre.name) % GENRE_GRADIENTS.length];
                   return (
@@ -1530,6 +2204,381 @@ export function LibraryView(): React.JSX.Element {
                             <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                         </>
+                      ) : null}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
+
+        {/* ================================================================ */}
+        {/* MUSIC FOLDERS TAB                                                */}
+        {/* ================================================================ */}
+        {!isSearchingMode && subTab === 'folders' ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              {folderBreadcrumbs.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={() => setFolderBreadcrumbs((prev) => prev.slice(0, -1))}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-[#18181c] px-3 py-1 text-xs font-semibold text-zinc-200 hover:bg-[#242429] hover:text-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  Back
+                </button>
+              ) : null}
+
+              <nav aria-label="Music folder path" className="flex flex-wrap items-center gap-1 text-sm">
+                {folderBreadcrumbs.map((crumb, idx) => {
+                  const isLast = idx === folderBreadcrumbs.length - 1;
+                  return (
+                    <React.Fragment key={`${crumb.id ?? 'root'}-${idx}`}>
+                      {idx > 0 ? (
+                        <ChevronRight className="h-4 w-4 text-zinc-600" aria-hidden="true" />
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={isLast}
+                        onClick={() => setFolderBreadcrumbs((prev) => prev.slice(0, idx + 1))}
+                        className={`rounded px-1.5 py-0.5 text-sm font-bold transition ${
+                          isLast
+                            ? 'cursor-default text-white'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {crumb.name}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </nav>
+            </div>
+
+            {foldersLoading ? (
+              <div className="space-y-2" role="status" aria-label="Loading music folders">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-14 rounded-xl border border-white/[0.06] bg-[#121215] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : folderItems.length === 0 ? (
+              <div className="rounded-2xl border border-white/[0.08] bg-[#121215] px-6 py-14 text-center">
+                <FolderOpen className="mx-auto mb-3 h-9 w-9 text-zinc-600" aria-hidden="true" />
+                <p className="text-sm font-semibold text-zinc-200">Folder is empty</p>
+                <p className="mt-1 text-xs text-zinc-500">
+                  No subdirectories or playable audio files were returned by LMS.
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#121215]">
+                {folderItems.map((item) => {
+                  const isFolder = item.type === 'folder';
+                  return (
+                    <li
+                      key={`${item.type}-${item.id}`}
+                      className="flex items-center justify-between gap-4 px-4 py-3 transition hover:bg-[#18181c]"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 ring-1 ring-white/10">
+                          {isFolder ? (
+                            <Folder className="h-5 w-5 text-amber-400" aria-hidden="true" />
+                          ) : (
+                            <FileAudio className="h-5 w-5 text-[#1db954]" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          {isFolder ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFolderBreadcrumbs((prev) => [
+                                  ...prev,
+                                  { id: item.id, name: item.name },
+                                ])
+                              }
+                              className="group inline-flex max-w-full items-center gap-1.5 text-left"
+                            >
+                              <span className="truncate text-sm font-semibold text-zinc-100 group-hover:text-[#1ed760]">
+                                {item.name}
+                              </span>
+                              <ChevronRight
+                                className="h-4 w-4 shrink-0 text-zinc-500 group-hover:text-[#1ed760]"
+                                aria-hidden="true"
+                              />
+                            </button>
+                          ) : (
+                            <p className="truncate text-sm font-medium text-zinc-100">{item.name}</p>
+                          )}
+                          <p className="truncate text-xs capitalize text-zinc-500">
+                            {isFolder ? 'Directory' : item.type}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        {isFolder ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFolderBreadcrumbs((prev) => [
+                                ...prev,
+                                { id: item.id, name: item.name },
+                              ])
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-white/[0.1] hover:text-white"
+                          >
+                            Open
+                            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        ) : null}
+
+                        <button
+                          type="button"
+                          onClick={() => void playFolderItem(item, 'load')}
+                          aria-label={`Play ${item.name}`}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#1db954] px-3.5 py-1.5 text-xs font-bold text-black transition hover:bg-[#1ed760]"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                          Play
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void playFolderItem(item, 'add')}
+                          aria-label={`Add ${item.name} to queue`}
+                          title="Add to queue"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.1] text-zinc-300 transition hover:bg-white/[0.1] hover:text-white"
+                        >
+                          <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ) : null}
+
+        {/* ================================================================ */}
+        {/* INTERNET RADIO & LMS APPS TAB                                    */}
+        {/* ================================================================ */}
+        {!isSearchingMode && subTab === 'radios' ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              {activeBrowseApp ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (browseBreadcrumbs.length > 1) {
+                      setBrowseBreadcrumbs((prev) => prev.slice(0, -1));
+                    } else {
+                      setActiveBrowseApp(null);
+                      setBrowseBreadcrumbs([]);
+                      setBrowseItems([]);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-[#18181c] px-3 py-1 text-xs font-semibold text-zinc-200 hover:bg-[#242429] hover:text-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  Back
+                </button>
+              ) : null}
+
+              <nav aria-label="Radio and Apps path" className="flex flex-wrap items-center gap-1 text-sm">
+                <button
+                  type="button"
+                  disabled={!activeBrowseApp}
+                  onClick={() => {
+                    setActiveBrowseApp(null);
+                    setBrowseBreadcrumbs([]);
+                    setBrowseItems([]);
+                  }}
+                  className={`rounded px-1.5 py-0.5 text-sm font-bold transition ${
+                    !activeBrowseApp
+                      ? 'cursor-default text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Radio &amp; Apps
+                </button>
+                {browseBreadcrumbs.map((crumb, idx) => {
+                  const isLast = idx === browseBreadcrumbs.length - 1;
+                  return (
+                    <React.Fragment key={`${crumb.id ?? 'app-root'}-${idx}`}>
+                      <ChevronRight className="h-4 w-4 text-zinc-600" aria-hidden="true" />
+                      <button
+                        type="button"
+                        disabled={isLast}
+                        onClick={() => setBrowseBreadcrumbs((prev) => prev.slice(0, idx + 1))}
+                        className={`rounded px-1.5 py-0.5 text-sm font-bold transition ${
+                          isLast
+                            ? 'cursor-default text-white'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {crumb.name}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </nav>
+            </div>
+
+            {radiosLoading ? (
+              <div className="space-y-2" role="status" aria-label="Loading radio and apps">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-14 rounded-xl border border-white/[0.06] bg-[#121215] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : !activeBrowseApp ? (
+              radiosAndApps.length === 0 ? (
+                <div className="rounded-2xl border border-white/[0.08] bg-[#121215] px-6 py-14 text-center">
+                  <Globe className="mx-auto mb-3 h-9 w-9 text-zinc-600" aria-hidden="true" />
+                  <p className="text-sm font-semibold text-zinc-200">No Radio or LMS Apps found</p>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    Install Radio plugins or Music Service apps in Lyrion Music Server Settings.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {radiosAndApps.map((entry) => (
+                    <button
+                      key={`${entry.kind}-${entry.cmd}`}
+                      type="button"
+                      onClick={() => {
+                        setActiveBrowseApp(entry);
+                        setBrowseBreadcrumbs([{ id: undefined, name: entry.name }]);
+                      }}
+                      className="group flex items-center gap-3.5 rounded-2xl border border-white/[0.08] bg-[#121215] p-4 text-left transition hover:-translate-y-0.5 hover:border-white/[0.16] hover:bg-[#18181c]"
+                    >
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/10">
+                        {entry.icon ? (
+                          <img
+                            src={entry.icon}
+                            alt=""
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : entry.kind === 'radio' ? (
+                          <Radio className="h-5 w-5 text-[#1ed760]" aria-hidden="true" />
+                        ) : (
+                          <Globe className="h-5 w-5 text-sky-400" aria-hidden="true" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-bold text-white group-hover:text-[#1ed760]">
+                          {entry.name}
+                        </p>
+                        <p className="mt-0.5 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                          {entry.kind === 'radio' ? 'Internet Radio' : 'LMS App / Plugin'}
+                        </p>
+                      </div>
+                      <ChevronRight
+                        className="h-4 w-4 shrink-0 text-zinc-500 transition group-hover:translate-x-0.5 group-hover:text-white"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  ))}
+                </div>
+              )
+            ) : browseItems.length === 0 ? (
+              <div className="rounded-2xl border border-white/[0.08] bg-[#121215] px-6 py-14 text-center">
+                <Radio className="mx-auto mb-3 h-9 w-9 text-zinc-600" aria-hidden="true" />
+                <p className="text-sm font-semibold text-zinc-200">No items available</p>
+                <p className="mt-1 text-xs text-zinc-500">
+                  This section returned no playable streams or subfolders.
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#121215]">
+                {browseItems.map((item) => (
+                  <li
+                    key={`${activeBrowseApp.cmd}-${item.id}`}
+                    className="flex items-center justify-between gap-4 px-4 py-3 transition hover:bg-[#18181c]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-zinc-900 ring-1 ring-white/10">
+                        {item.icon ? (
+                          <img
+                            src={item.icon}
+                            alt=""
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : item.hasItems ? (
+                          <Folder className="h-5 w-5 text-amber-400" aria-hidden="true" />
+                        ) : (
+                          <Radio className="h-5 w-5 text-[#1db954]" aria-hidden="true" />
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        {item.hasItems ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBrowseBreadcrumbs((prev) => [
+                                ...prev,
+                                { id: item.id, name: item.name },
+                              ])
+                            }
+                            className="group inline-flex max-w-full items-center gap-1.5 text-left"
+                          >
+                            <span className="truncate text-sm font-semibold text-zinc-100 group-hover:text-[#1ed760]">
+                              {item.name}
+                            </span>
+                            <ChevronRight
+                              className="h-4 w-4 shrink-0 text-zinc-500 group-hover:text-[#1ed760]"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ) : (
+                          <p className="truncate text-sm font-semibold text-zinc-100">{item.name}</p>
+                        )}
+                        <p className="truncate text-xs capitalize text-zinc-500">
+                          {item.hasItems
+                            ? 'Category'
+                            : item.kind === 'radio'
+                              ? 'Internet Radio'
+                              : 'Stream'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      {item.hasItems ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBrowseBreadcrumbs((prev) => [
+                              ...prev,
+                              { id: item.id, name: item.name },
+                            ])
+                          }
+                          className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-white/[0.04] px-3.5 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-white/[0.1] hover:text-white"
+                        >
+                          Open
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      {item.isAudio ? (
+                        <button
+                          type="button"
+                          onClick={() => void playBrowseItem(activeBrowseApp.cmd, item.id)}
+                          aria-label={`Play ${item.name}`}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#1db954] px-3.5 py-1.5 text-xs font-bold text-black transition hover:bg-[#1ed760]"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                          Play
+                        </button>
                       ) : null}
                     </div>
                   </li>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -31,16 +31,18 @@ import {
 import {
   DENON_INPUT_SOURCES,
   type AudioOutputDevice,
+  type DiscoveredAvr,
   type DiscoveredServer,
+  type SettingsTab,
   type SleepPreventionMode,
   type WebviewSkin,
   type WolResult,
 } from '@shared/types';
 import { useApp } from '../context/AppContext';
 
-type SettingsTab = 'lms' | 'player' | 'windows' | 'wol' | 'avr';
-
 const KEYBOARD_SHORTCUTS: ReadonlyArray<{ keys: string; action: string }> = [
+  { keys: 'Ctrl + K', action: 'Open Command Palette (Jump to room, preset, or music)' },
+  { keys: 'Ctrl + Shift + M', action: 'Toggle Always-on-Top Mini-Player Mode' },
   { keys: 'F5', action: 'Reload active view or LMS Webview' },
   { keys: 'F10', action: 'Open Settings' },
   { keys: 'F11', action: 'Toggle Fullscreen' },
@@ -126,12 +128,19 @@ export function SettingsView(): React.JSX.Element {
     discoverServers,
     connectLms,
     disconnectLms,
+    triggerRescan,
+    openAudioPrefs,
+    avrDiscover,
     telnetLogs,
     squeezeliteStatus,
     avrState,
     setAvrDrawerOpen,
     windowState,
     setZoom,
+    demoMode,
+    setDemoMode,
+    settingsTab: activeTab,
+    setSettingsTab: setActiveTab,
     pushToast,
     isElectron,
   } = useApp();
@@ -139,7 +148,6 @@ export function SettingsView(): React.JSX.Element {
   const idPrefix = useId();
   const fieldId = (name: string) => `${idPrefix}-${name}`;
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>('lms');
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
 
@@ -158,6 +166,8 @@ export function SettingsView(): React.JSX.Element {
 
   const [testingLms, setTestingLms] = useState(false);
   const [savingLms, setSavingLms] = useState(false);
+  const [rescanBusy, setRescanBusy] = useState<'rescan' | 'wipecache' | null>(null);
+  const [confirmWipeCache, setConfirmWipeCache] = useState(false);
   const [lmsTestResult, setLmsTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -217,46 +227,180 @@ export function SettingsView(): React.JSX.Element {
   const [avrMaxVolume, setAvrMaxVolume] = useState(settings.avr.maxVolume);
   const [avrAutoPower, setAvrAutoPower] = useState(settings.avr.autoPowerOnPlay);
   const [avrAutoInput, setAvrAutoInput] = useState(settings.avr.autoInputOnPlay);
+  const [avrRouteCtrlVol, setAvrRouteCtrlVol] = useState(settings.avr.routeCtrlVolumeToAvr);
   const [savingAvr, setSavingAvr] = useState(false);
+  const [discoveringAvrs, setDiscoveringAvrs] = useState(false);
+  const [discoveredAvrs, setDiscoveredAvrs] = useState<DiscoveredAvr[]>([]);
+  const [avrDiscoveryRan, setAvrDiscoveryRan] = useState(false);
 
-  // Sync drafts whenever persisted settings update (e.g. after Reset Defaults)
+  // Track last-synced backend snapshots so unrelated background settings changes
+  // (e.g. zoom, window bounds, activePlayerId, roomPresets, tray toggle) NEVER wipe unsaved drafts.
+  const syncedLmsRef = useRef(settings.lms);
+  const syncedSqRef = useRef(settings.squeezelite);
+  const syncedWolRef = useRef(settings.wol);
+  const syncedAvrRef = useRef(settings.avr);
+
+  const isLmsDirty = useMemo(() => {
+    const s = syncedLmsRef.current;
+    return (
+      lmsAutoDiscover !== s.autoDiscover ||
+      lmsHost !== s.host ||
+      lmsHttpPort !== String(s.httpPort) ||
+      lmsCliPort !== String(s.cliPort) ||
+      lmsUseHttps !== s.useHttps ||
+      lmsUsername !== s.username ||
+      lmsPassword !== s.password ||
+      lmsWebviewSkin !== s.webviewSkin
+    );
+  }, [
+    lmsAutoDiscover,
+    lmsHost,
+    lmsHttpPort,
+    lmsCliPort,
+    lmsUseHttps,
+    lmsUsername,
+    lmsPassword,
+    lmsWebviewSkin,
+  ]);
+
+  const isSqDirty = useMemo(() => {
+    const s = syncedSqRef.current;
+    return (
+      sqEnabled !== s.enabled ||
+      sqAutoStart !== s.autoStart ||
+      sqPlayerName !== s.playerName ||
+      sqMacAddress !== s.macAddress ||
+      sqOutputDevice !== s.outputDevice ||
+      sqFilterWdmKs !== s.filterWdmKs ||
+      sqWasapiExclusive !== s.wasapiExclusive ||
+      sqLatencyMs !== String(s.latencyMs) ||
+      sqStreamBuf !== String(s.streamBufferKb) ||
+      sqOutputBuf !== String(s.outputBufferKb) ||
+      sqIdleTimeout !== String(s.idleTimeoutSec) ||
+      sqExtraArgs !== s.extraArgs
+    );
+  }, [
+    sqEnabled,
+    sqAutoStart,
+    sqPlayerName,
+    sqMacAddress,
+    sqOutputDevice,
+    sqFilterWdmKs,
+    sqWasapiExclusive,
+    sqLatencyMs,
+    sqStreamBuf,
+    sqOutputBuf,
+    sqIdleTimeout,
+    sqExtraArgs,
+  ]);
+
+  const isWolDirty = useMemo(() => {
+    const s = syncedWolRef.current;
+    return (
+      wolEnabled !== s.enabled ||
+      wolMac !== s.macAddress ||
+      wolBroadcast !== s.broadcastAddress ||
+      wolPort !== String(s.port) ||
+      wolAutoWake !== s.autoWakeOnStart
+    );
+  }, [wolEnabled, wolMac, wolBroadcast, wolPort, wolAutoWake]);
+
+  const isAvrDirty = useMemo(() => {
+    const s = syncedAvrRef.current;
+    return (
+      avrEnabled !== s.enabled ||
+      avrBrand !== s.brand ||
+      avrHost !== s.host ||
+      avrPort !== String(s.port) ||
+      avrMaxVolume !== s.maxVolume ||
+      avrAutoPower !== s.autoPowerOnPlay ||
+      avrAutoInput !== s.autoInputOnPlay ||
+      avrRouteCtrlVol !== s.routeCtrlVolumeToAvr
+    );
+  }, [
+    avrEnabled,
+    avrBrand,
+    avrHost,
+    avrPort,
+    avrMaxVolume,
+    avrAutoPower,
+    avrAutoInput,
+    avrRouteCtrlVol,
+  ]);
+
+  const syncLmsFromSettings = useCallback((lms: typeof settings.lms) => {
+    syncedLmsRef.current = lms;
+    setLmsAutoDiscover(lms.autoDiscover);
+    setLmsHost(lms.host);
+    setLmsHttpPort(String(lms.httpPort));
+    setLmsCliPort(String(lms.cliPort));
+    setLmsUseHttps(lms.useHttps);
+    setLmsUsername(lms.username);
+    setLmsPassword(lms.password);
+    setLmsWebviewSkin(lms.webviewSkin);
+  }, []);
+
+  const syncSqFromSettings = useCallback((sq: typeof settings.squeezelite) => {
+    syncedSqRef.current = sq;
+    setSqEnabled(sq.enabled);
+    setSqAutoStart(sq.autoStart);
+    setSqPlayerName(sq.playerName);
+    setSqMacAddress(sq.macAddress);
+    setSqOutputDevice(sq.outputDevice);
+    setSqFilterWdmKs(sq.filterWdmKs);
+    setSqWasapiExclusive(sq.wasapiExclusive);
+    setSqLatencyMs(String(sq.latencyMs));
+    setSqStreamBuf(String(sq.streamBufferKb));
+    setSqOutputBuf(String(sq.outputBufferKb));
+    setSqIdleTimeout(String(sq.idleTimeoutSec));
+    setSqExtraArgs(sq.extraArgs);
+  }, []);
+
+  const syncWolFromSettings = useCallback((wol: typeof settings.wol) => {
+    syncedWolRef.current = wol;
+    setWolEnabled(wol.enabled);
+    setWolMac(wol.macAddress);
+    setWolBroadcast(wol.broadcastAddress);
+    setWolPort(String(wol.port));
+    setWolAutoWake(wol.autoWakeOnStart);
+  }, []);
+
+  const syncAvrFromSettings = useCallback((avr: typeof settings.avr) => {
+    syncedAvrRef.current = avr;
+    setAvrEnabled(avr.enabled);
+    setAvrBrand(avr.brand);
+    setAvrHost(avr.host);
+    setAvrPort(String(avr.port));
+    setAvrMaxVolume(avr.maxVolume);
+    setAvrAutoPower(avr.autoPowerOnPlay);
+    setAvrAutoInput(avr.autoInputOnPlay);
+    setAvrRouteCtrlVol(avr.routeCtrlVolumeToAvr);
+  }, []);
+
+  // Only hydrate a section from persisted settings when that section isn't being actively edited
   useEffect(() => {
-    setLmsAutoDiscover(settings.lms.autoDiscover);
-    setLmsHost(settings.lms.host);
-    setLmsHttpPort(String(settings.lms.httpPort));
-    setLmsCliPort(String(settings.lms.cliPort));
-    setLmsUseHttps(settings.lms.useHttps);
-    setLmsUsername(settings.lms.username);
-    setLmsPassword(settings.lms.password);
-    setLmsWebviewSkin(settings.lms.webviewSkin);
+    if (!isLmsDirty) {
+      syncLmsFromSettings(settings.lms);
+    }
+  }, [settings.lms, isLmsDirty, syncLmsFromSettings]);
 
-    setSqEnabled(settings.squeezelite.enabled);
-    setSqAutoStart(settings.squeezelite.autoStart);
-    setSqPlayerName(settings.squeezelite.playerName);
-    setSqMacAddress(settings.squeezelite.macAddress);
-    setSqOutputDevice(settings.squeezelite.outputDevice);
-    setSqFilterWdmKs(settings.squeezelite.filterWdmKs);
-    setSqWasapiExclusive(settings.squeezelite.wasapiExclusive);
-    setSqLatencyMs(String(settings.squeezelite.latencyMs));
-    setSqStreamBuf(String(settings.squeezelite.streamBufferKb));
-    setSqOutputBuf(String(settings.squeezelite.outputBufferKb));
-    setSqIdleTimeout(String(settings.squeezelite.idleTimeoutSec));
-    setSqExtraArgs(settings.squeezelite.extraArgs);
+  useEffect(() => {
+    if (!isSqDirty) {
+      syncSqFromSettings(settings.squeezelite);
+    }
+  }, [settings.squeezelite, isSqDirty, syncSqFromSettings]);
 
-    setWolEnabled(settings.wol.enabled);
-    setWolMac(settings.wol.macAddress);
-    setWolBroadcast(settings.wol.broadcastAddress);
-    setWolPort(String(settings.wol.port));
-    setWolAutoWake(settings.wol.autoWakeOnStart);
+  useEffect(() => {
+    if (!isWolDirty) {
+      syncWolFromSettings(settings.wol);
+    }
+  }, [settings.wol, isWolDirty, syncWolFromSettings]);
 
-    setAvrEnabled(settings.avr.enabled);
-    setAvrBrand(settings.avr.brand);
-    setAvrHost(settings.avr.host);
-    setAvrPort(String(settings.avr.port));
-    setAvrMaxVolume(settings.avr.maxVolume);
-    setAvrAutoPower(settings.avr.autoPowerOnPlay);
-    setAvrAutoInput(settings.avr.autoInputOnPlay);
-  }, [settings]);
+  useEffect(() => {
+    if (!isAvrDirty) {
+      syncAvrFromSettings(settings.avr);
+    }
+  }, [settings.avr, isAvrDirty, syncAvrFromSettings]);
 
   // Fetch local audio devices when opening Local Player tab or toggling WDM-KS filter
   const fetchAudioDevices = useCallback(async (filterOutWdmKs: boolean) => {
@@ -287,7 +431,11 @@ export function SettingsView(): React.JSX.Element {
   const handleResetDefaults = async () => {
     setResetting(true);
     try {
-      await resetSettings();
+      const fresh = await resetSettings();
+      syncLmsFromSettings(fresh.lms);
+      syncSqFromSettings(fresh.squeezelite);
+      syncWolFromSettings(fresh.wol);
+      syncAvrFromSettings(fresh.avr);
       setConfirmReset(false);
       pushToast({
         tone: 'success',
@@ -323,7 +471,8 @@ export function SettingsView(): React.JSX.Element {
         httpPort: srv.httpPort,
         cliPort: srv.cliPort,
       };
-      await updateSettings({ lms: patch });
+      const updated = await updateSettings({ lms: patch });
+      syncLmsFromSettings(updated.lms);
       await connectLms(patch);
       pushToast({
         tone: 'success',
@@ -379,7 +528,8 @@ export function SettingsView(): React.JSX.Element {
     setSavingLms(true);
     try {
       const patch = buildLmsPatch();
-      await updateSettings({ lms: patch });
+      const updated = await updateSettings({ lms: patch });
+      syncLmsFromSettings(updated.lms);
       if (patch.host) {
         await connectLms(patch);
       }
@@ -443,23 +593,41 @@ export function SettingsView(): React.JSX.Element {
   const saveLocalPlayerSettings = async (restartAfter = false) => {
     setSavingSq(true);
     try {
-      await updateSettings({
-        squeezelite: {
-          enabled: sqEnabled,
-          autoStart: sqAutoStart,
-          playerName: sqPlayerName.trim() || 'Squeezelite-JR',
-          macAddress: sqMacAddress.trim(),
-          outputDevice: sqOutputDevice,
-          filterWdmKs: sqFilterWdmKs,
-          wasapiExclusive: sqWasapiExclusive,
-          latencyMs: Math.max(10, Number.parseInt(sqLatencyMs, 10) || 100),
-          streamBufferKb: Math.max(256, Number.parseInt(sqStreamBuf, 10) || 2048),
-          outputBufferKb: Math.max(256, Number.parseInt(sqOutputBuf, 10) || 3445),
-          idleTimeoutSec: Math.max(0, Number.parseInt(sqIdleTimeout, 10) || 0),
-          extraArgs: sqExtraArgs.trim(),
-        },
-      });
-      if (restartAfter && window.squeezeliteJr) {
+      const prevSq = syncedSqRef.current;
+      const nextSqPatch = {
+        enabled: sqEnabled,
+        autoStart: sqAutoStart,
+        playerName: sqPlayerName.trim() || 'Squeezelite-JR',
+        macAddress: sqMacAddress.trim(),
+        outputDevice: sqOutputDevice,
+        filterWdmKs: sqFilterWdmKs,
+        wasapiExclusive: sqWasapiExclusive,
+        latencyMs: Math.max(10, Number.parseInt(sqLatencyMs, 10) || 100),
+        streamBufferKb: Math.max(256, Number.parseInt(sqStreamBuf, 10) || 2048),
+        outputBufferKb: Math.max(256, Number.parseInt(sqOutputBuf, 10) || 3445),
+        idleTimeoutSec: Math.max(0, Number.parseInt(sqIdleTimeout, 10) || 0),
+        extraArgs: sqExtraArgs.trim(),
+      };
+      const launchConfigChanged =
+        prevSq.playerName !== nextSqPatch.playerName ||
+        prevSq.macAddress !== nextSqPatch.macAddress ||
+        prevSq.outputDevice !== nextSqPatch.outputDevice ||
+        prevSq.wasapiExclusive !== nextSqPatch.wasapiExclusive ||
+        prevSq.latencyMs !== nextSqPatch.latencyMs ||
+        prevSq.streamBufferKb !== nextSqPatch.streamBufferKb ||
+        prevSq.outputBufferKb !== nextSqPatch.outputBufferKb ||
+        prevSq.idleTimeoutSec !== nextSqPatch.idleTimeoutSec ||
+        prevSq.extraArgs !== nextSqPatch.extraArgs;
+
+      const wasRunning =
+        squeezeliteStatus.state === 'running' || squeezeliteStatus.state === 'starting';
+
+      const updated = await updateSettings({ squeezelite: nextSqPatch });
+      syncSqFromSettings(updated.squeezelite);
+
+      // Avoid double-restarting: main.ts already auto-restarts when running & launch args changed.
+      const autoRestartedByMain = nextSqPatch.enabled && wasRunning && launchConfigChanged;
+      if (restartAfter && nextSqPatch.enabled && window.squeezeliteJr && !autoRestartedByMain) {
         await window.squeezeliteJr.squeezelite.restart();
       }
       pushToast({
@@ -508,7 +676,7 @@ export function SettingsView(): React.JSX.Element {
     event.preventDefault();
     setSavingWol(true);
     try {
-      await updateSettings({
+      const updated = await updateSettings({
         wol: {
           enabled: wolEnabled,
           macAddress: wolMac.trim(),
@@ -517,6 +685,7 @@ export function SettingsView(): React.JSX.Element {
           autoWakeOnStart: wolAutoWake,
         },
       });
+      syncWolFromSettings(updated.wol);
       pushToast({ tone: 'success', title: 'Wake-on-LAN settings saved' });
     } finally {
       setSavingWol(false);
@@ -565,13 +734,44 @@ export function SettingsView(): React.JSX.Element {
     }
   };
 
+  const handleTriggerRescan = async (mode: 'rescan' | 'wipecache') => {
+    if (rescanBusy) return;
+    setRescanBusy(mode);
+    setConfirmWipeCache(false);
+    try {
+      await triggerRescan(mode);
+    } finally {
+      setRescanBusy(null);
+    }
+  };
+
   // Tab 5 handlers
+  const handleDiscoverAvrs = async () => {
+    if (discoveringAvrs) return;
+    setDiscoveringAvrs(true);
+    setAvrDiscoveryRan(false);
+    try {
+      const found = await avrDiscover(2500);
+      setDiscoveredAvrs(found);
+      setAvrDiscoveryRan(true);
+      if (found.length === 0) {
+        pushToast({
+          tone: 'info',
+          title: 'No Denon / Marantz AVRs discovered',
+          detail: 'Ensure your receiver has Network Control enabled and is on the same subnet.',
+        });
+      }
+    } finally {
+      setDiscoveringAvrs(false);
+    }
+  };
+
   const handleSaveAndConnectAvr = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setSavingAvr(true);
     try {
       const portNum = Number.parseInt(avrPort, 10) || 23;
-      await updateSettings({
+      const updated = await updateSettings({
         avr: {
           enabled: avrEnabled,
           brand: avrBrand,
@@ -580,9 +780,14 @@ export function SettingsView(): React.JSX.Element {
           maxVolume: avrMaxVolume,
           autoPowerOnPlay: avrAutoPower,
           autoInputOnPlay: avrAutoInput,
+          routeCtrlVolumeToAvr: avrRouteCtrlVol,
         },
       });
+      syncAvrFromSettings(updated.avr);
       if (avrEnabled && avrHost.trim() && window.squeezeliteJr) {
+        if (demoMode) {
+          setDemoMode(false);
+        }
         await window.squeezeliteJr.avr.connect(avrHost.trim(), portNum);
       }
       pushToast({
@@ -1096,6 +1301,85 @@ export function SettingsView(): React.JSX.Element {
                 </div>
               ) : null}
             </section>
+
+            {/* LMS Library Rescan */}
+            <section className="rounded-2xl border border-white/[0.08] bg-[#121215] p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-white">LMS Library Scanner</h2>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Scan for newly added music files or rebuild the Lyrion Music Server database from scratch.
+                  </p>
+                </div>
+                {connection.libraryStats?.scanning ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1db954]/35 bg-[#1db954]/15 px-3 py-1 text-xs font-semibold text-[#1ed760]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    {connection.libraryStats.scanProgress || 'Scan in progress…'}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1 text-xs text-zinc-400">
+                    Idle
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={
+                    (connection.status !== 'connected' && !demoMode) ||
+                    rescanBusy !== null ||
+                    Boolean(connection.libraryStats?.scanning)
+                  }
+                  onClick={() => void handleTriggerRescan('rescan')}
+                  className="inline-flex items-center gap-2 rounded-full bg-[#1db954] px-4 py-2 text-xs font-bold text-black transition hover:bg-[#1ed760] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                >
+                  {rescanBusy === 'rescan' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  Look for New &amp; Changed Media
+                </button>
+
+                {confirmWipeCache ? (
+                  <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1.5">
+                    <span className="text-xs font-semibold text-amber-200">
+                      Clear library cache &amp; rescan all?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={rescanBusy !== null}
+                      onClick={() => void handleTriggerRescan('wipecache')}
+                      className="rounded-full bg-amber-500 px-3 py-1 text-xs font-bold text-black hover:bg-amber-400 cursor-pointer"
+                    >
+                      Confirm Wipe
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmWipeCache(false)}
+                      className="rounded-full bg-white/10 px-2.5 py-1 text-xs font-semibold text-zinc-200 hover:bg-white/20 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      (connection.status !== 'connected' && !demoMode) ||
+                      rescanBusy !== null ||
+                      Boolean(connection.libraryStats?.scanning)
+                    }
+                    onClick={() => setConfirmWipeCache(true)}
+                    className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-[#18181c] px-4 py-2 text-xs font-semibold text-zinc-200 transition hover:border-amber-400/40 hover:bg-amber-500/10 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Clear Library &amp; Rescan Everything
+                  </button>
+                )}
+              </div>
+            </section>
           </div>
         ) : null}
 
@@ -1194,6 +1478,15 @@ export function SettingsView(): React.JSX.Element {
                       aria-hidden="true"
                     />
                     Restart
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openAudioPrefs()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1db954]/35 bg-[#1db954]/12 px-3.5 py-2 text-xs font-semibold text-[#1ed760] transition hover:bg-[#1db954]/22 cursor-pointer"
+                  >
+                    <Sliders className="h-3.5 w-3.5" aria-hidden="true" />
+                    LMS Audio Prefs
                   </button>
                 </div>
               </div>
@@ -1976,6 +2269,72 @@ export function SettingsView(): React.JSX.Element {
                 onChange={setAvrEnabled}
               />
 
+              {/* LAN SSDP Auto-Discovery */}
+              <div className="rounded-xl border border-white/[0.08] bg-[#18181c]/55 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-zinc-100">
+                      Auto-Discover Receivers on LAN (SSDP)
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-400">
+                      Scan your local network for Denon and Marantz AVRs and auto-fill IP &amp; brand.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={discoveringAvrs}
+                    onClick={() => void handleDiscoverAvrs()}
+                    className="inline-flex items-center gap-2 rounded-full border border-[#1db954]/40 bg-[#1db954]/15 px-3.5 py-1.5 text-xs font-semibold text-[#1ed760] transition hover:bg-[#1db954]/25 disabled:opacity-60 cursor-pointer"
+                  >
+                    {discoveringAvrs ? (
+                      <Radar className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {discoveringAvrs ? 'Scanning LAN…' : 'Discover AVRs on LAN'}
+                  </button>
+                </div>
+
+                {discoveredAvrs.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {discoveredAvrs.map((avr) => (
+                      <div
+                        key={avr.host}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#121215] px-3.5 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-bold text-white">{avr.name}</p>
+                          <p className="truncate font-mono text-[11px] text-zinc-400">
+                            {avr.host} · {avr.model}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAvrEnabled(true);
+                            setAvrBrand(avr.brand);
+                            setAvrHost(avr.host);
+                            setAvrPort('23');
+                            pushToast({
+                              tone: 'info',
+                              title: `Selected ${avr.name}`,
+                              detail: 'Click "Save & Connect AVR" to connect.',
+                            });
+                          }}
+                          className="shrink-0 rounded-full bg-[#1db954] px-3 py-1 text-[11px] font-bold text-black hover:bg-[#1ed760] cursor-pointer"
+                        >
+                          Use
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : avrDiscoveryRan ? (
+                  <p className="text-xs text-zinc-500">
+                    No Denon or Marantz AVRs responded to SSDP broadcast. You can still enter the static IP address manually below.
+                  </p>
+                ) : null}
+              </div>
+
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
                 <div className="sm:col-span-3">
                   <label
@@ -2069,6 +2428,14 @@ export function SettingsView(): React.JSX.Element {
                   description="Wake the AVR from Standby and select your listening input automatically when LMS playback starts."
                   checked={avrAutoPower}
                   onChange={setAvrAutoPower}
+                />
+
+                <ToggleRow
+                  id={fieldId('avr-route-ctrl-vol')}
+                  label="Route Ctrl + Volume Hotkeys to AVR"
+                  description="When the AVR is connected, Ctrl + Media Volume Up/Down/Mute adjusts hardware receiver volume instead of LMS software volume."
+                  checked={avrRouteCtrlVol}
+                  onChange={setAvrRouteCtrlVol}
                 />
 
                 <div className="flex flex-col gap-2 rounded-xl border border-white/[0.06] bg-[#18181c]/55 p-4 sm:flex-row sm:items-center sm:justify-between">

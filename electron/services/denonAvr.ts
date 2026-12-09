@@ -1,9 +1,11 @@
+import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import {
   DEFAULT_APP_SETTINGS,
   type AvrConfig,
   type AvrState,
+  type DiscoveredAvr,
 } from '../../src/shared/types';
 
 const COMMAND_SPACING_MS = 85;
@@ -79,6 +81,205 @@ export function formatDenonVolumeCommand(volume: number): string {
 }
 
 /**
+ * Formats a target volume into a Denon/Marantz Zone 2 command (`Z200` .. `Z298`).
+ */
+export function formatZone2VolumeCommand(volume: number): string {
+  const safeInput = Number.isFinite(volume) ? volume : 0;
+  const clamped = Math.max(0, Math.min(98, Math.round(safeInput)));
+  return `Z2${String(clamped).padStart(2, '0')}`;
+}
+
+/**
+ * Parses HTTP-style SSDP UDP response headers into a lowercase key map.
+ */
+export function parseSsdpHeaders(raw: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const lines = raw.split(/\r?\n/);
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const val = line.slice(colon + 1).trim();
+    headers[key] = val;
+  }
+  return headers;
+}
+
+/**
+ * Extracts text content of the first matching XML tag (namespace-agnostic).
+ */
+export function extractXmlTag(xml: string, tagName: string): string {
+  const regex = new RegExp(`<(?:[a-z0-9_-]+:)?${tagName}\\b[^>]*>([\\s\\S]*?)</(?:[a-z0-9_-]+:)?${tagName}>`, 'i');
+  const match = regex.exec(xml);
+  if (!match) return '';
+  return match[1]
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+}
+
+const KNOWN_Z2_NON_SOURCES = new Set([
+  'ON',
+  'OFF',
+  'UP',
+  'DOWN',
+  'MUON',
+  'MUOFF',
+  '?',
+  'CS',
+  'CV',
+  'HPF',
+  'PS',
+  'SLP',
+  'STBY',
+]);
+
+/**
+ * Discovers Denon / Marantz AVRs on the local LAN via SSDP M-SEARCH (239.255.255.255:1900)
+ * and fetches their UPnP description XML for friendly name & model details.
+ */
+export async function discoverDenonAvrs(timeoutMs = 2500): Promise<DiscoveredAvr[]> {
+  const clampedTimeout = Math.max(800, Math.min(8000, Math.floor(timeoutMs)));
+  const candidates = new Map<string, { host: string; location: string; server: string }>();
+
+  await new Promise<void>((resolve) => {
+    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    let closed = false;
+
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+      resolve();
+    };
+
+    const timer = setTimeout(finish, clampedTimeout);
+    timer.unref?.();
+
+    socket.on('error', () => {
+      clearTimeout(timer);
+      finish();
+    });
+
+    socket.on('message', (buf, rinfo) => {
+      const text = buf.toString('utf8');
+      const headers = parseSsdpHeaders(text);
+      const location = headers.location;
+      if (!location) return;
+      const server = `${headers.server ?? ''} ${headers.st ?? ''} ${headers.usn ?? ''}`.trim();
+
+      let host = rinfo.address;
+      try {
+        const parsedUrl = new URL(location);
+        if (parsedUrl.hostname) {
+          host = parsedUrl.hostname;
+        }
+      } catch {
+        // fallback to rinfo.address
+      }
+
+      if (!candidates.has(host)) {
+        candidates.set(host, { host, location, server });
+      }
+    });
+
+    socket.bind(0, () => {
+      try {
+        socket.setBroadcast(true);
+      } catch {
+        // optional
+      }
+
+      const targets = [
+        'urn:schemas-denon-com:device:ACT-Denon:1',
+        'urn:schemas-upnp-org:device:MediaRenderer:1',
+        'ssdp:all',
+      ];
+
+      for (const st of targets) {
+        const packet = Buffer.from(
+          [
+            'M-SEARCH * HTTP/1.1',
+            'HOST: 239.255.255.255:1900',
+            'MAN: "ssdp:discover"',
+            'MX: 2',
+            `ST: ${st}`,
+            '',
+            '',
+          ].join('\r\n'),
+          'utf8',
+        );
+        socket.send(packet, 1900, '239.255.255.255', () => {
+          // ignore send errors on individual interfaces
+        });
+      }
+    });
+  });
+
+  const results: DiscoveredAvr[] = [];
+  const seenHosts = new Set<string>();
+
+  await Promise.allSettled(
+    Array.from(candidates.values()).map(async ({ host, location, server }) => {
+      if (seenHosts.has(host)) return;
+
+      let xml = '';
+      try {
+        const controller = new AbortController();
+        const fetchTimer = setTimeout(() => controller.abort(), 1400);
+        try {
+          const resp = await fetch(location, { signal: controller.signal });
+          if (resp.ok) {
+            xml = await resp.text();
+          }
+        } finally {
+          clearTimeout(fetchTimer);
+        }
+      } catch {
+        // Some AVRs reject HTTP XML fetch; fall back to SSDP header inspection
+      }
+
+      const manufacturer = extractXmlTag(xml, 'manufacturer');
+      const model = extractXmlTag(xml, 'modelName') || extractXmlTag(xml, 'modelDescription');
+      const friendlyName = extractXmlTag(xml, 'friendlyName');
+      const combined = `${manufacturer} ${model} ${friendlyName} ${server}`.toLowerCase();
+
+      const isDenon = combined.includes('denon') || combined.includes('act-denon');
+      const isMarantz = combined.includes('marantz');
+      const isHeosAvr =
+        combined.includes('heos') &&
+        (combined.includes('avr') || combined.includes('sr') || combined.includes('cinema'));
+
+      if (!isDenon && !isMarantz && !isHeosAvr) {
+        return;
+      }
+
+      seenHosts.add(host);
+      const brand: 'denon' | 'marantz' = isMarantz ? 'marantz' : 'denon';
+      results.push({
+        host,
+        name: friendlyName || model || `${brand === 'marantz' ? 'Marantz' : 'Denon'} AVR (${host})`,
+        manufacturer: manufacturer || (brand === 'marantz' ? 'Marantz' : 'Denon'),
+        model: model || 'Network AV Receiver',
+        brand,
+        location,
+      });
+    }),
+  );
+
+  return results.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
  * Parses a single `\r`-delimited AVR status message into a partial AvrState patch.
  */
 export function parseAvrMessage(line: string): Partial<AvrState> | null {
@@ -99,6 +300,46 @@ export function parseAvrMessage(line: string): Partial<AvrState> | null {
   }
   if (msg === 'ZMOFF') {
     return { mainZonePower: 'STANDBY' };
+  }
+
+  if (msg === 'Z2ON') {
+    return { zone2Power: 'ON' };
+  }
+  if (msg === 'Z2OFF') {
+    return { zone2Power: 'STANDBY' };
+  }
+  if (msg === 'Z2MUON') {
+    return { zone2Muted: true };
+  }
+  if (msg === 'Z2MUOFF') {
+    return { zone2Muted: false };
+  }
+  if (msg.startsWith('Z2')) {
+    const rest = msg.slice(2).trim();
+    if (!rest) return null;
+
+    // Check numeric Zone 2 volume (e.g. Z240 or Z2405)
+    const z2Vol = parseDenonVolumeToken(rest);
+    if (z2Vol !== null) {
+      return {
+        zone2Volume: z2Vol,
+        zone2VolumeDb: denonVolumeToDb(z2Vol),
+      };
+    }
+
+    // Check Zone 2 input source (e.g. Z2CD, Z2MPLAY, Z2NET, Z2SAT/CBL)
+    const firstToken = rest.split(/\s+/)[0];
+    if (
+      /^[A-Z0-9/]+$/.test(rest) &&
+      !KNOWN_Z2_NON_SOURCES.has(firstToken) &&
+      !rest.startsWith('FAVORITE') &&
+      !rest.startsWith('QUICK') &&
+      !rest.startsWith('SMART') &&
+      !rest.startsWith('CH')
+    ) {
+      return { zone2InputSource: rest };
+    }
+    return null;
   }
 
   if (msg.startsWith('MVMAX')) {
@@ -195,6 +436,11 @@ export class DenonAvrClient extends EventEmitter {
       muted: false,
       inputSource: '',
       soundMode: '',
+      zone2Power: 'UNKNOWN',
+      zone2Volume: 0,
+      zone2VolumeDb: denonVolumeToDb(0),
+      zone2Muted: false,
+      zone2InputSource: '',
       lastError: null,
       lastUpdated: Date.now(),
     };
@@ -408,7 +654,7 @@ export class DenonAvrClient extends EventEmitter {
       return this.getState();
     }
 
-    const queries = ['PW?', 'ZM?', 'MV?', 'MU?', 'SI?', 'MS?'];
+    const queries = ['PW?', 'ZM?', 'MV?', 'MU?', 'SI?', 'MS?', 'Z2?', 'Z2MU?'];
     const pending = queries.map((cmd) =>
       this.enqueueCommand(cmd, false, 1000).catch(() => ''),
     );
@@ -558,6 +804,92 @@ export class DenonAvrClient extends EventEmitter {
     try {
       await this.enqueueCommand(`MS${cleaned}`, false, 1000);
       this.patchState({ soundMode: cleaned });
+    } catch (err) {
+      this.patchState({
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return this.getState();
+  }
+
+  public async setZone2Power(on: boolean): Promise<AvrState> {
+    const connected = await this.ensureConnected();
+    if (!connected) {
+      return this.getState();
+    }
+
+    try {
+      await this.enqueueCommand(on ? 'Z2ON' : 'Z2OFF', false, 1000);
+      this.patchState({ zone2Power: on ? 'ON' : 'STANDBY' });
+    } catch (err) {
+      this.patchState({
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return this.getState();
+  }
+
+  public async setZone2Volume(volume: number): Promise<AvrState> {
+    const connected = await this.ensureConnected();
+    if (!connected) {
+      return this.getState();
+    }
+
+    const maxVol = clampMaxVolume(this.config.maxVolume);
+    const safeInput = Number.isFinite(volume) ? volume : 0;
+    const clamped = Math.max(0, Math.min(Math.floor(maxVol), Math.round(safeInput)));
+    const cmd = formatZone2VolumeCommand(clamped);
+
+    try {
+      await this.enqueueCommand(cmd, false, 1000);
+      this.patchState({
+        zone2Volume: clamped,
+        zone2VolumeDb: denonVolumeToDb(clamped),
+      });
+    } catch (err) {
+      this.patchState({
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return this.getState();
+  }
+
+  public async setZone2Mute(muted: boolean | 'toggle'): Promise<AvrState> {
+    const connected = await this.ensureConnected();
+    if (!connected) {
+      return this.getState();
+    }
+
+    const targetMuted = muted === 'toggle' ? !this.state.zone2Muted : muted;
+    try {
+      await this.enqueueCommand(targetMuted ? 'Z2MUON' : 'Z2MUOFF', false, 1000);
+      this.patchState({ zone2Muted: targetMuted });
+    } catch (err) {
+      this.patchState({
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return this.getState();
+  }
+
+  public async setZone2Input(sourceCode: string): Promise<AvrState> {
+    const cleaned = sourceCode.trim().toUpperCase();
+    if (!cleaned) {
+      return this.getState();
+    }
+
+    const connected = await this.ensureConnected();
+    if (!connected) {
+      return this.getState();
+    }
+
+    try {
+      await this.enqueueCommand(`Z2${cleaned}`, false, 1000);
+      this.patchState({ zone2InputSource: cleaned });
     } catch (err) {
       this.patchState({
         lastError: err instanceof Error ? err.message : String(err),

@@ -3,6 +3,7 @@
 // ============================================================================
 
 export type UiView = 'library' | 'playlists' | 'rooms' | 'settings' | 'webview';
+export type SettingsTab = 'lms' | 'player' | 'windows' | 'wol' | 'avr';
 export type WebviewSkin = 'material' | 'classic';
 export type SleepPreventionMode = 'off' | 'while-playing' | 'always';
 export type LmsConnectionStatus =
@@ -25,7 +26,9 @@ export type ShortcutAction =
   | 'zoom-out'
   | 'zoom-reset'
   | 'toggle-avr'
-  | 'toggle-webview';
+  | 'toggle-webview'
+  | 'toggle-mini-player'
+  | 'command-palette';
 
 // ----------------------------------------------------------------------------
 // Settings Schema
@@ -66,6 +69,7 @@ export interface AvrConfig {
   maxVolume: number; // Denon scale 0..98 (80 = 0 dB)
   autoPowerOnPlay: boolean;
   autoInputOnPlay: string; // e.g. 'MPLAY', 'CD', 'NET', or ''
+  routeCtrlVolumeToAvr: boolean;
   pollIntervalMs: number;
 }
 
@@ -75,6 +79,14 @@ export interface WolConfig {
   broadcastAddress: string;
   port: number;
   autoWakeOnStart: boolean;
+}
+
+export interface WindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized: boolean;
 }
 
 export interface WindowsConfig {
@@ -87,6 +99,15 @@ export interface WindowsConfig {
   trackNotifications: boolean;
   trackNotificationsOnlyWhenUnfocused: boolean;
   zoomFactor: number; // 0.5 .. 2.0 (1.0 = 100%)
+  windowBounds?: WindowBounds;
+}
+
+export interface RoomPreset {
+  id: string;
+  name: string;
+  leaderId: string;
+  memberIds: string[]; // All synced room IDs in this preset (including leaderId)
+  createdAt: number;
 }
 
 export interface AppSettings {
@@ -95,10 +116,15 @@ export interface AppSettings {
   avr: AvrConfig;
   wol: WolConfig;
   windows: WindowsConfig;
+  roomPresets: RoomPreset[];
 }
 
 export type DeepPartial<T> = {
-  [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];
+  [K in keyof T]?: T[K] extends Array<infer U>
+    ? U[]
+    : T[K] extends object
+      ? DeepPartial<T[K]>
+      : T[K];
 };
 
 // ----------------------------------------------------------------------------
@@ -138,6 +164,9 @@ export interface LmsConnectionState {
   error: string | null;
   lastUpdated: number;
   libraryStats: LmsLibraryStats | null;
+  reconnecting?: boolean;
+  reconnectAttempt?: number;
+  nextRetryAt?: number | null;
 }
 
 export interface LmsPlayer {
@@ -197,7 +226,16 @@ export interface LmsPlayerStatus {
   queue: LmsTrack[];
   syncedWith: string[];
   rate: number;
+  sleepRemainingSec?: number;
   updatedAt: number;
+}
+
+export interface PlayerAudioPrefs {
+  transitionType: 0 | 1 | 2 | 3 | 4; // 0=None, 1=Crossfade, 2=Fade In, 3=Fade Out, 4=Fade In & Out
+  transitionDuration: number; // seconds (0..30)
+  replayGainMode: 0 | 1 | 2 | 3; // 0=Off, 1=Track Gain, 2=Album Gain, 3=Smart Gain
+  syncVolume: boolean;
+  digitalVolumeControl: boolean;
 }
 
 export interface LmsAlbum {
@@ -236,6 +274,24 @@ export interface LmsFavorite {
   name: string;
   type: string;
   image?: string;
+  hasItems: boolean;
+  isAudio: boolean;
+  url?: string;
+}
+
+export interface LmsFolderItem {
+  id: string;
+  name: string;
+  type: 'folder' | 'track' | 'playlist' | 'unknown';
+  url?: string;
+}
+
+export interface LmsRadioOrApp {
+  id: string;
+  name: string;
+  cmd: string;
+  icon?: string;
+  kind: 'radio' | 'app';
   hasItems: boolean;
   isAudio: boolean;
   url?: string;
@@ -309,6 +365,15 @@ export interface AvrOption {
   label: string;
 }
 
+export interface DiscoveredAvr {
+  host: string;
+  name: string;
+  manufacturer: string;
+  model: string;
+  brand: 'denon' | 'marantz';
+  location: string;
+}
+
 export interface AvrState {
   connected: boolean;
   host: string;
@@ -322,6 +387,11 @@ export interface AvrState {
   muted: boolean;
   inputSource: string;
   soundMode: string;
+  zone2Power: AvrPowerState;
+  zone2Volume: number;
+  zone2VolumeDb: number;
+  zone2Muted: boolean;
+  zone2InputSource: string;
   lastError: string | null;
   lastUpdated: number;
 }
@@ -363,6 +433,7 @@ export const DENON_SOUND_MODES: readonly AvrOption[] = [
 export interface WindowState {
   isMaximized: boolean;
   isFullScreen: boolean;
+  isMiniPlayer: boolean;
   zoomFactor: number;
 }
 
@@ -411,6 +482,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     maxVolume: 75,
     autoPowerOnPlay: false,
     autoInputOnPlay: 'MPLAY',
+    routeCtrlVolumeToAvr: false,
     pollIntervalMs: 10000,
   },
   wol: {
@@ -431,6 +503,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     trackNotificationsOnlyWhenUnfocused: true,
     zoomFactor: 1.0,
   },
+  roomPresets: [],
 };
 
 // ----------------------------------------------------------------------------
@@ -468,6 +541,10 @@ export const IPC_CHANNELS = {
   LMS_SYNC_PLAYERS: 'lms:sync-players',
   LMS_UNSYNC_PLAYER: 'lms:unsync-player',
   LMS_RENAME_PLAYER: 'lms:rename-player',
+  LMS_TRIGGER_RESCAN: 'lms:trigger-rescan',
+  LMS_SET_SLEEP_TIMER: 'lms:set-sleep-timer',
+  LMS_GET_PLAYER_AUDIO_PREFS: 'lms:get-player-audio-prefs',
+  LMS_SET_PLAYER_AUDIO_PREFS: 'lms:set-player-audio-prefs',
 
   // LMS Queue & Library
   LMS_GET_ALBUMS: 'lms:get-albums',
@@ -477,14 +554,22 @@ export const IPC_CHANNELS = {
   LMS_GET_PLAYLISTS: 'lms:get-playlists',
   LMS_GET_PLAYLIST_TRACKS: 'lms:get-playlist-tracks',
   LMS_GET_FAVORITES: 'lms:get-favorites',
+  LMS_GET_MUSIC_FOLDER: 'lms:get-music-folder',
+  LMS_PLAY_FOLDER_ITEM: 'lms:play-folder-item',
+  LMS_GET_RADIOS_AND_APPS: 'lms:get-radios-and-apps',
+  LMS_GET_BROWSE_ITEMS: 'lms:get-browse-items',
+  LMS_PLAY_BROWSE_ITEM: 'lms:play-browse-item',
   LMS_SEARCH: 'lms:search',
   LMS_QUEUE_ALBUM: 'lms:queue-album',
+  LMS_PLAY_ALBUM_FROM_TRACK: 'lms:play-album-from-track',
   LMS_QUEUE_ARTIST: 'lms:queue-artist',
   LMS_QUEUE_TRACK: 'lms:queue-track',
   LMS_QUEUE_PLAYLIST: 'lms:queue-playlist',
   LMS_PLAY_FAVORITE: 'lms:play-favorite',
   LMS_JUMP_TO_QUEUE_INDEX: 'lms:jump-to-queue-index',
   LMS_REMOVE_QUEUE_INDEX: 'lms:remove-queue-index',
+  LMS_MOVE_QUEUE_ITEM: 'lms:move-queue-item',
+  LMS_GET_QUEUE_SLICE: 'lms:get-queue-slice',
   LMS_CLEAR_QUEUE: 'lms:clear-queue',
   LMS_SAVE_QUEUE_AS_PLAYLIST: 'lms:save-queue-as-playlist',
 
@@ -497,6 +582,7 @@ export const IPC_CHANNELS = {
 
   // Denon / Marantz AVR
   AVR_GET_STATE: 'avr:get-state',
+  AVR_DISCOVER: 'avr:discover',
   AVR_CONNECT: 'avr:connect',
   AVR_DISCONNECT: 'avr:disconnect',
   AVR_REFRESH: 'avr:refresh',
@@ -506,6 +592,10 @@ export const IPC_CHANNELS = {
   AVR_SET_MUTE: 'avr:set-mute',
   AVR_SET_INPUT: 'avr:set-input',
   AVR_SET_SOUND_MODE: 'avr:set-sound-mode',
+  AVR_SET_ZONE2_POWER: 'avr:set-zone2-power',
+  AVR_SET_ZONE2_VOLUME: 'avr:set-zone2-volume',
+  AVR_SET_ZONE2_MUTE: 'avr:set-zone2-mute',
+  AVR_SET_ZONE2_INPUT: 'avr:set-zone2-input',
   AVR_SEND_RAW: 'avr:send-raw',
 
   // Wake-on-LAN & Native Windows
@@ -519,6 +609,7 @@ export const IPC_CHANNELS = {
   WINDOW_MAXIMIZE_TOGGLE: 'window:maximize-toggle',
   WINDOW_CLOSE: 'window:close',
   WINDOW_SET_FULLSCREEN: 'window:set-fullscreen',
+  WINDOW_TOGGLE_MINI_PLAYER: 'window:toggle-mini-player',
   WINDOW_TOGGLE_DEVTOOLS: 'window:toggle-devtools',
   WINDOW_SET_ZOOM: 'window:set-zoom',
 
@@ -563,7 +654,7 @@ export interface SqueezeliteJrApi {
     sendTelnetCommand: (command: string) => Promise<string>;
     fetchArtworkDataUrl: (url: string) => Promise<string | null>;
 
-    getPlayers: () => Promise<LmsPlayer[]>;
+    getPlayers: (forceRefresh?: boolean) => Promise<LmsPlayer[]>;
     setActivePlayer: (playerId: string | null) => Promise<LmsPlayerStatus | null>;
     getPlayerStatus: (playerId?: string) => Promise<LmsPlayerStatus | null>;
     playbackControl: (action: PlaybackAction, playerId?: string) => Promise<void>;
@@ -574,9 +665,16 @@ export interface SqueezeliteJrApi {
     setPower: (power: boolean, playerId?: string) => Promise<void>;
     setShuffle: (mode: 0 | 1 | 2, playerId?: string) => Promise<void>;
     setRepeat: (mode: 0 | 1 | 2, playerId?: string) => Promise<void>;
-    syncPlayers: (masterId: string, targetId: string) => Promise<void>;
+    syncPlayers: (leaderPlayerId: string, joiningPlayerId: string) => Promise<void>;
     unsyncPlayer: (playerId: string) => Promise<void>;
     renamePlayer: (playerId: string, name: string) => Promise<void>;
+    triggerRescan: (mode: 'rescan' | 'wipecache') => Promise<void>;
+    setSleepTimer: (seconds: number, playerId?: string) => Promise<void>;
+    getPlayerAudioPrefs: (playerId?: string) => Promise<PlayerAudioPrefs>;
+    setPlayerAudioPrefs: (
+      patch: Partial<PlayerAudioPrefs>,
+      playerId?: string,
+    ) => Promise<PlayerAudioPrefs>;
 
     getAlbums: (options?: AlbumQueryOptions) => Promise<PagedResult<LmsAlbum>>;
     getAlbumTracks: (albumId: string) => Promise<LmsTrack[]>;
@@ -585,15 +683,31 @@ export interface SqueezeliteJrApi {
     getPlaylists: (start?: number, limit?: number) => Promise<PagedResult<LmsPlaylist>>;
     getPlaylistTracks: (playlistId: string) => Promise<LmsTrack[]>;
     getFavorites: (itemId?: string) => Promise<LmsFavorite[]>;
+    getMusicFolder: (folderId?: string) => Promise<LmsFolderItem[]>;
+    playFolderItem: (
+      item: LmsFolderItem,
+      cmd?: QueueCommand,
+      playerId?: string,
+    ) => Promise<void>;
+    getRadiosAndApps: () => Promise<LmsRadioOrApp[]>;
+    getBrowseItems: (cmd: string, itemId?: string) => Promise<LmsRadioOrApp[]>;
+    playBrowseItem: (cmd: string, itemId: string, playerId?: string) => Promise<void>;
     search: (term: string, limit?: number) => Promise<LmsSearchResults>;
 
     queueAlbum: (albumId: string, cmd?: QueueCommand, playerId?: string) => Promise<void>;
+    playAlbumFromTrack: (
+      albumId: string,
+      trackIndex: number,
+      playerId?: string,
+    ) => Promise<void>;
     queueArtist: (artistId: string, cmd?: QueueCommand, playerId?: string) => Promise<void>;
     queueTrack: (trackId: string, cmd?: QueueCommand, playerId?: string) => Promise<void>;
     queuePlaylist: (playlistId: string, cmd?: QueueCommand, playerId?: string) => Promise<void>;
     playFavorite: (favoriteId: string, cmd?: QueueCommand, playerId?: string) => Promise<void>;
     jumpToQueueIndex: (index: number, playerId?: string) => Promise<void>;
     removeQueueIndex: (index: number, playerId?: string) => Promise<void>;
+    moveQueueItem: (fromIndex: number, toIndex: number, playerId?: string) => Promise<void>;
+    getQueueSlice: (start: number, limit: number, playerId?: string) => Promise<LmsTrack[]>;
     clearQueue: (playerId?: string) => Promise<void>;
     saveQueueAsPlaylist: (name: string, playerId?: string) => Promise<void>;
 
@@ -612,6 +726,7 @@ export interface SqueezeliteJrApi {
   };
   avr: {
     getState: () => Promise<AvrState>;
+    discover: (timeoutMs?: number) => Promise<DiscoveredAvr[]>;
     connect: (host?: string, port?: number) => Promise<AvrState>;
     disconnect: () => Promise<AvrState>;
     refresh: () => Promise<AvrState>;
@@ -621,6 +736,10 @@ export interface SqueezeliteJrApi {
     setMute: (muted: boolean | 'toggle') => Promise<AvrState>;
     setInput: (sourceCode: string) => Promise<AvrState>;
     setSoundMode: (modeCode: string) => Promise<AvrState>;
+    setZone2Power: (on: boolean) => Promise<AvrState>;
+    setZone2Volume: (volume: number) => Promise<AvrState>;
+    setZone2Mute: (muted: boolean | 'toggle') => Promise<AvrState>;
+    setZone2Input: (sourceCode: string) => Promise<AvrState>;
     sendRaw: (command: string) => Promise<string>;
     onStateChanged: (cb: (state: AvrState) => void) => Unsubscribe;
   };
@@ -643,6 +762,7 @@ export interface SqueezeliteJrApi {
     toggleMaximize: () => Promise<void>;
     close: () => Promise<void>;
     setFullScreen: (fullScreen?: boolean) => Promise<void>;
+    toggleMiniPlayer: (enabled?: boolean) => Promise<WindowState>;
     toggleDevTools: () => Promise<void>;
     setZoom: (zoomFactor: number) => Promise<number>;
     onStateChanged: (cb: (state: WindowState) => void) => Unsubscribe;

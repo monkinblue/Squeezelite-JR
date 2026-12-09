@@ -18,8 +18,11 @@ export function useKeyboardShortcuts(): void {
     setActiveView,
     avrDrawerOpen,
     setAvrDrawerOpen,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
     windowState,
     setZoom,
+    toggleMiniPlayer,
     triggerReload,
     playbackControl,
   } = useApp();
@@ -29,8 +32,11 @@ export function useKeyboardShortcuts(): void {
     setActiveView,
     avrDrawerOpen,
     setAvrDrawerOpen,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
     zoomFactor: windowState.zoomFactor,
     setZoom,
+    toggleMiniPlayer,
     triggerReload,
     playbackControl,
   });
@@ -40,8 +46,11 @@ export function useKeyboardShortcuts(): void {
     setActiveView,
     avrDrawerOpen,
     setAvrDrawerOpen,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
     zoomFactor: windowState.zoomFactor,
     setZoom,
+    toggleMiniPlayer,
     triggerReload,
     playbackControl,
   };
@@ -102,6 +111,12 @@ export function useKeyboardShortcuts(): void {
         case 'toggle-avr':
           cur.setAvrDrawerOpen(!cur.avrDrawerOpen);
           break;
+        case 'toggle-mini-player':
+          void cur.toggleMiniPlayer();
+          break;
+        case 'command-palette':
+          cur.setCommandPaletteOpen(!cur.commandPaletteOpen);
+          break;
       }
     };
 
@@ -124,13 +139,19 @@ export function useKeyboardShortcuts(): void {
         return;
       }
       if (key === 'F11') {
-        event.preventDefault();
-        dispatchShortcut('toggle-fullscreen');
+        // In Electron, main.ts handles F11 directly via before-input-event to avoid double-toggling
+        if (!window.squeezeliteJr) {
+          event.preventDefault();
+          dispatchShortcut('toggle-fullscreen');
+        }
         return;
       }
       if (key === 'F12') {
-        event.preventDefault();
-        dispatchShortcut('toggle-devtools');
+        // In Electron, main.ts handles F12 directly via before-input-event to avoid double-toggling
+        if (!window.squeezeliteJr) {
+          event.preventDefault();
+          dispatchShortcut('toggle-devtools');
+        }
         return;
       }
 
@@ -153,6 +174,19 @@ export function useKeyboardShortcuts(): void {
         if (!event.shiftKey && key.toLowerCase() === 'm') {
           event.preventDefault();
           dispatchShortcut('toggle-webview');
+          return;
+        }
+        if (event.shiftKey && key.toLowerCase() === 'm') {
+          // In Electron, main.ts handles Ctrl+Shift+M directly via before-input-event
+          if (!window.squeezeliteJr) {
+            event.preventDefault();
+            dispatchShortcut('toggle-mini-player');
+          }
+          return;
+        }
+        if (!event.shiftKey && key.toLowerCase() === 'k') {
+          event.preventDefault();
+          dispatchShortcut('command-palette');
           return;
         }
         if (event.shiftKey && key.toLowerCase() === 'a') {

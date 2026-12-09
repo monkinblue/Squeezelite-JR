@@ -53,20 +53,60 @@ describe('Wake-on-LAN & SettingsStore', () => {
 
       const updated = store.update({
         lms: { host: '192.168.1.100', httpPort: 9002 },
-        avr: { enabled: true, host: '192.168.1.200', maxVolume: 70 },
-        windows: { zoomFactor: 1.25 },
+        avr: {
+          enabled: true,
+          host: '192.168.1.200',
+          maxVolume: 70,
+          routeCtrlVolumeToAvr: true,
+        },
+        windows: {
+          zoomFactor: 1.25,
+          windowBounds: { x: 120, y: 80, width: 1440, height: 900, isMaximized: false },
+        },
+        roomPresets: [
+          {
+            id: 'preset-downstairs',
+            name: 'Downstairs',
+            leaderId: '02:11:22:33:44:55',
+            memberIds: ['02:11:22:33:44:55', '02:11:22:33:44:66'],
+            createdAt: 1700000000000,
+          },
+        ],
       });
 
       expect(updated.lms.host).toBe('192.168.1.100');
       expect(updated.lms.cliPort).toBe(DEFAULT_APP_SETTINGS.lms.cliPort);
       expect(updated.avr.maxVolume).toBe(70);
+      expect(updated.avr.routeCtrlVolumeToAvr).toBe(true);
       expect(updated.windows.zoomFactor).toBe(1.25);
+      expect(updated.windows.windowBounds).toEqual({
+        x: 120,
+        y: 80,
+        width: 1440,
+        height: 900,
+        isMaximized: false,
+      });
+      expect(updated.roomPresets).toHaveLength(1);
+      expect(updated.roomPresets[0].name).toBe('Downstairs');
 
       const reloadedStore = new SettingsStore({ filePath });
       const reloaded = reloadedStore.load();
       expect(reloaded.lms.host).toBe('192.168.1.100');
       expect(reloaded.squeezelite.macAddress).toBe(loaded.squeezelite.macAddress);
+      expect(reloaded.avr.routeCtrlVolumeToAvr).toBe(true);
       expect(reloaded.windows.zoomFactor).toBe(1.25);
+      expect(reloaded.windows.windowBounds).toEqual({
+        x: 120,
+        y: 80,
+        width: 1440,
+        height: 900,
+        isMaximized: false,
+      });
+      expect(reloaded.roomPresets).toHaveLength(1);
+      expect(reloaded.roomPresets[0].memberIds).toEqual([
+        '02:11:22:33:44:55',
+        '02:11:22:33:44:66',
+      ]);
 
       const merged = deepMergeSettings(DEFAULT_APP_SETTINGS, {
         wol: { enabled: true, macAddress: 'AA:BB:CC:DD:EE:FF' },

@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Clock,
   Disc3,
+  ListEnd,
   ListMusic,
   ListPlus,
   Loader2,
+  Mic2,
   Play,
   Plus,
   RefreshCw,
@@ -14,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { LmsPlaylist, LmsTrack } from '@shared/types';
 import { useApp } from '../context/AppContext';
+import { useContextMenu } from '../components/ContextMenu';
 
 function formatTrackDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
@@ -37,15 +40,18 @@ export function PlaylistsView(): React.JSX.Element {
     connection,
     demoMode,
     setDemoMode,
+    librarySessionKey,
     setActiveView,
     getPlaylists,
     getPlaylistTracks,
     queuePlaylist,
     queueTrack,
+    navigateToArtist,
     saveQueueAsPlaylist,
     setShuffle,
     playerStatus,
   } = useApp();
+  const { openContextMenu } = useContextMenu();
 
   const quickSaveInputId = useId();
   const isReady = connection.status === 'connected' || demoMode;
@@ -60,33 +66,40 @@ export function PlaylistsView(): React.JSX.Element {
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [savingQueue, setSavingQueue] = useState(false);
   const [busyAction, setBusyAction] = useState<'play' | 'shuffle' | 'add' | null>(null);
+  const listSeqRef = useRef(0);
 
   const loadPlaylists = useCallback(async () => {
     if (!isReady) return;
+    const seq = ++listSeqRef.current;
     setLoadingList(true);
     try {
       const res = await getPlaylists(0, 150);
+      if (listSeqRef.current !== seq) return;
       setPlaylists(res.items);
       setSelectedId((prev) => {
         if (prev && res.items.some((p) => p.id === prev)) return prev;
         return res.items[0]?.id ?? null;
       });
     } catch {
+      if (listSeqRef.current !== seq) return;
       setPlaylists([]);
+      setSelectedId(null);
     } finally {
-      setLoadingList(false);
+      if (listSeqRef.current === seq) {
+        setLoadingList(false);
+      }
     }
   }, [isReady, getPlaylists]);
 
   useEffect(() => {
+    listSeqRef.current += 1;
+    setPlaylists([]);
+    setSelectedId(null);
+    setTracks([]);
     if (isReady) {
       void loadPlaylists();
-    } else {
-      setPlaylists([]);
-      setSelectedId(null);
-      setTracks([]);
     }
-  }, [isReady, loadPlaylists]);
+  }, [librarySessionKey, isReady, loadPlaylists]);
 
   const selectedPlaylist = useMemo(
     () => playlists.find((p) => p.id === selectedId) ?? null,
@@ -495,6 +508,44 @@ export function PlaylistsView(): React.JSX.Element {
                         return (
                           <tr
                             key={`${track.id}-${idx}`}
+                            onContextMenu={(e) => {
+                              openContextMenu(
+                                e,
+                                [
+                                  {
+                                    id: 'play-now',
+                                    label: 'Play Now',
+                                    icon: <Play className="h-3.5 w-3.5 text-[#1ed760]" />,
+                                    onSelect: () => void queueTrack(track.id, 'load'),
+                                  },
+                                  {
+                                    id: 'play-next',
+                                    label: 'Play Next',
+                                    icon: <ListEnd className="h-3.5 w-3.5" />,
+                                    onSelect: () => void queueTrack(track.id, 'insert'),
+                                  },
+                                  {
+                                    id: 'add-queue',
+                                    label: 'Add to Queue',
+                                    icon: <Plus className="h-3.5 w-3.5" />,
+                                    onSelect: () => void queueTrack(track.id, 'add'),
+                                  },
+                                  ...(track.artistId
+                                    ? [
+                                        {
+                                          id: 'go-artist',
+                                          label: `Go to Artist (${track.artist})`,
+                                          icon: <Mic2 className="h-3.5 w-3.5" />,
+                                          dividerBefore: true,
+                                          onSelect: () =>
+                                            navigateToArtist(track.artistId!, track.artist),
+                                        },
+                                      ]
+                                    : []),
+                                ],
+                                track.title,
+                              );
+                            }}
                             className={`group transition-colors ${
                               isCurrent ? 'bg-[#1db954]/[0.08]' : 'hover:bg-[#18181c]'
                             }`}

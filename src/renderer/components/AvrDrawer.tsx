@@ -23,13 +23,17 @@ export const AvrDrawer: React.FC = () => {
     settings,
     demoMode,
     setDemoMode,
-    setActiveView,
+    openSettingsTab,
     avrSetPower,
     avrSetVolume,
     avrVolumeStep,
     avrSetMute,
     avrSetInput,
     avrSetSoundMode,
+    avrSetZone2Power,
+    avrSetZone2Volume,
+    avrSetZone2Mute,
+    avrSetZone2Input,
     avrRefresh,
   } = useApp();
 
@@ -39,8 +43,11 @@ export const AvrDrawer: React.FC = () => {
   const pressedOutsideRef = useRef(false);
 
   const [refreshing, setRefreshing] = useState(false);
+  const [activeZone, setActiveZone] = useState<'main' | 'zone2'>('main');
   const [dragVolume, setDragVolume] = useState<number | null>(null);
+  const [dragZone2Volume, setDragZone2Volume] = useState<number | null>(null);
   const volThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const z2VolThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Synchronize native top-layer modal <dialog> with React open state
   useEffect(() => {
@@ -61,13 +68,17 @@ export const AvrDrawer: React.FC = () => {
   }, [avrDrawerOpen]);
 
   useEffect(() => {
-    const clearDrag = (): void => setDragVolume(null);
+    const clearDrag = (): void => {
+      setDragVolume(null);
+      setDragZone2Volume(null);
+    };
     window.addEventListener('pointerup', clearDrag);
     window.addEventListener('pointercancel', clearDrag);
     return () => {
       window.removeEventListener('pointerup', clearDrag);
       window.removeEventListener('pointercancel', clearDrag);
       if (volThrottleRef.current) clearTimeout(volThrottleRef.current);
+      if (z2VolThrottleRef.current) clearTimeout(z2VolThrottleRef.current);
     };
   }, []);
 
@@ -112,7 +123,7 @@ export const AvrDrawer: React.FC = () => {
 
   const handleOpenSettings = (): void => {
     dialogRef.current?.close();
-    setActiveView('settings');
+    openSettingsTab('avr');
   };
 
   const isConfigured = settings.avr.enabled || avrState.connected || demoMode;
@@ -123,6 +134,10 @@ export const AvrDrawer: React.FC = () => {
   const currentVol = Math.min(maxVolume, Math.max(0, dragVolume ?? avrState.volume));
   const currentDb = Number((currentVol - 80).toFixed(1));
   const isPowerOn = avrState.power === 'ON';
+  const z2PowerOn = avrState.zone2Power === 'ON';
+  const z2MaxVol = Math.floor(maxVolume);
+  const currentZ2Vol = Math.min(z2MaxVol, Math.max(0, Math.round(dragZone2Volume ?? avrState.zone2Volume ?? 0)));
+  const currentZ2Db = Number((currentZ2Vol - 80).toFixed(1));
 
   const handleVolumeSliderChange = (event: React.ChangeEvent<HTMLInputElement>): void => {
     const next = Number(event.target.value);
@@ -133,6 +148,17 @@ export const AvrDrawer: React.FC = () => {
     volThrottleRef.current = setTimeout(() => {
       void avrSetVolume(next);
     }, 45);
+  };
+
+  const handleZone2VolumeChange = (event: React.ChangeEvent<HTMLInputElement>): void => {
+    const next = Number(event.target.value);
+    setDragZone2Volume(next);
+    if (z2VolThrottleRef.current) {
+      clearTimeout(z2VolThrottleRef.current);
+    }
+    z2VolThrottleRef.current = setTimeout(() => {
+      void avrSetZone2Volume(next);
+    }, 55);
   };
 
   return (
@@ -184,9 +210,14 @@ export const AvrDrawer: React.FC = () => {
                 />
                 <span className="font-mono text-[11px] truncate">{hostDisplay}</span>
                 {demoMode && (
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                    · Demo
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDemoMode(false)}
+                    className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                    title="Exit Demo Mode to use your real Denon/Marantz receiver"
+                  >
+                    Exit Demo
+                  </button>
                 )}
               </div>
             </div>
@@ -268,6 +299,227 @@ export const AvrDrawer: React.FC = () => {
                   </div>
                 )}
 
+                {/* Zone Switcher (Main Zone / Zone 2) */}
+                <div
+                  role="tablist"
+                  aria-label="AVR Zones"
+                  className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/[0.08] bg-[#09090b] p-1"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeZone === 'main'}
+                    onClick={() => setActiveZone('main')}
+                    className={`rounded-lg py-1.5 text-xs font-semibold transition cursor-pointer ${
+                      activeZone === 'main'
+                        ? 'bg-[#1db954] text-black shadow-sm'
+                        : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    Main Zone
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeZone === 'zone2'}
+                    onClick={() => setActiveZone('zone2')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition cursor-pointer ${
+                      activeZone === 'zone2'
+                        ? 'bg-[#1db954] text-black shadow-sm'
+                        : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    <span>Zone 2</span>
+                    {z2PowerOn ? (
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          activeZone === 'zone2' ? 'bg-black' : 'bg-[#1ed760]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                  </button>
+                </div>
+
+                {activeZone === 'zone2' ? (
+                  <>
+                    {/* Zone 2 Power */}
+                    <section aria-label="Zone 2 Power Control">
+                      <div className="rounded-xl bg-[#18181c] border border-white/[0.08] p-4 flex items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                            Zone 2 Power
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`h-2 w-2 rounded-full ${
+                                z2PowerOn
+                                  ? 'bg-[#1ed760] shadow-[0_0_8px_rgba(30,215,96,0.75)]'
+                                  : 'bg-amber-400'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span className="text-sm font-semibold text-white">
+                              {z2PowerOn
+                                ? 'Zone 2 ON'
+                                : avrState.zone2Power === 'STANDBY'
+                                  ? 'Off / Standby'
+                                  : 'Unknown'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void avrSetZone2Power(!z2PowerOn)}
+                          aria-pressed={z2PowerOn}
+                          className={`h-10 px-4 rounded-xl font-semibold text-xs flex items-center gap-2 border transition-all cursor-pointer ${
+                            z2PowerOn
+                              ? 'bg-[#1db954]/20 hover:bg-[#1db954]/30 border-[#1db954]/50 text-[#1ed760]'
+                              : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300'
+                          }`}
+                        >
+                          <Power className="h-4 w-4" aria-hidden="true" />
+                          <span>{z2PowerOn ? 'ON' : 'OFF'}</span>
+                        </button>
+                      </div>
+                    </section>
+
+                    {/* Zone 2 Volume */}
+                    <section aria-label="Zone 2 Volume" className="space-y-3">
+                      <div className="rounded-xl bg-[#09090b] border border-white/[0.08] p-4 space-y-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                            Zone 2 Volume
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] text-[10px] font-mono text-zinc-300">
+                            <ShieldCheck className="h-3 w-3 text-[#1ed760]" aria-hidden="true" />
+                            Max {(z2MaxVol - 80) > 0 ? '+' : ''}{(z2MaxVol - 80).toFixed(1)} dB
+                          </span>
+                        </div>
+
+                        <div className="flex items-baseline justify-between gap-2">
+                          <div
+                            className={`font-mono tabular-nums text-3xl font-bold tracking-tight ${
+                              avrState.zone2Muted ? 'text-rose-400' : 'text-white'
+                            }`}
+                          >
+                            {avrState.zone2Muted
+                              ? 'MUTED'
+                              : `${currentZ2Db > 0 ? '+' : ''}${currentZ2Db.toFixed(1)} dB`}
+                          </div>
+                          <div className="text-right">
+                            <div className="font-mono tabular-nums text-sm font-semibold text-[#1ed760]">
+                              {currentZ2Vol}
+                            </div>
+                            <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                              Z2 Scale
+                            </div>
+                          </div>
+                        </div>
+
+                        <input
+                          type="range"
+                          className="studio-slider"
+                          min={0}
+                          max={z2MaxVol}
+                          step={1}
+                          value={currentZ2Vol}
+                          aria-label="AVR Zone 2 volume"
+                          onChange={handleZone2VolumeChange}
+                          style={
+                            {
+                              '--attr-min': 0,
+                              '--attr-max': z2MaxVol,
+                              '--control-value': currentZ2Vol,
+                            } as React.CSSProperties
+                          }
+                        />
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void avrSetZone2Volume(Math.max(0, currentZ2Vol - 1))}
+                            aria-label="Decrease Zone 2 volume by 1 dB"
+                            className="h-9 rounded-lg bg-[#18181c] hover:bg-[#242429] border border-white/[0.08] text-xs font-mono font-medium text-zinc-200 flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>1 dB</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void avrSetZone2Mute('toggle')}
+                            aria-pressed={avrState.zone2Muted}
+                            className={`h-9 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                              avrState.zone2Muted
+                                ? 'bg-rose-500/20 border-rose-500/45 text-rose-300'
+                                : 'bg-[#18181c] hover:bg-[#242429] border-white/[0.08] text-zinc-200'
+                            }`}
+                          >
+                            {avrState.zone2Muted ? (
+                              <>
+                                <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Muted</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Mute</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void avrSetZone2Volume(Math.min(z2MaxVol, currentZ2Vol + 1))
+                            }
+                            aria-label="Increase Zone 2 volume by 1 dB"
+                            className="h-9 rounded-lg bg-[#18181c] hover:bg-[#242429] border border-white/[0.08] text-xs font-mono font-medium text-zinc-200 flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>1 dB</span>
+                          </button>
+                        </div>
+                      </div>
+                    </section>
+
+                    {/* Zone 2 Source */}
+                    <section aria-label="Zone 2 Input Source" className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Zone 2 Source
+                        </h2>
+                        {avrState.zone2InputSource && (
+                          <span className="text-[11px] font-mono text-[#1ed760]">
+                            {avrState.zone2InputSource}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        {DENON_INPUT_SOURCES.map((source) => {
+                          const active = avrState.zone2InputSource === source.code;
+                          return (
+                            <button
+                              key={`z2-${source.code}`}
+                              type="button"
+                              onClick={() => void avrSetZone2Input(source.code)}
+                              aria-pressed={active}
+                              className={`px-1.5 py-2.5 rounded-lg border text-[11px] font-medium truncate transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#1db954]/20 border-[#1db954]/55 text-[#1ed760] font-semibold'
+                                  : 'bg-[#18181c] hover:bg-[#242429] border-white/[0.07] text-zinc-300 hover:text-white'
+                              }`}
+                              title={`Zone 2: ${source.label} (${source.code})`}
+                            >
+                              {source.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  </>
+                ) : (
+                  <>
                 {/* Power Control */}
                 <section aria-label="AVR Power Control">
                   <div className="rounded-xl bg-[#18181c] border border-white/[0.08] p-4 flex items-center justify-between gap-3">
@@ -316,10 +568,10 @@ export const AvrDrawer: React.FC = () => {
                       </span>
                       <span
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] text-[10px] font-mono text-zinc-300"
-                        title={`Safety ceiling prevents volume above ${maxVolume} (${(maxVolume - 80).toFixed(1)} dB)`}
+                        title={`Safety ceiling prevents volume above ${(maxVolume - 80) > 0 ? '+' : ''}${(maxVolume - 80).toFixed(1)} dB (Denon scale ${maxVolume})`}
                       >
                         <ShieldCheck className="h-3 w-3 text-[#1ed760]" aria-hidden="true" />
-                        Max {maxVolume}
+                        Max {(maxVolume - 80) > 0 ? '+' : ''}{(maxVolume - 80).toFixed(1)} dB
                       </span>
                     </div>
 
@@ -488,6 +740,8 @@ export const AvrDrawer: React.FC = () => {
                     })}
                   </div>
                 </section>
+                  </>
+                )}
               </>
             )}
           </div>

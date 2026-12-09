@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Disc3,
+  Layers,
   ListMusic,
+  Moon,
   Pause,
   Play,
   Repeat,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { LmsTrack } from '@shared/types';
 import { useApp } from '../context/AppContext';
+import { getSyncedMemberIds } from '../utils/roomGrouping';
 
 function formatTime(totalSeconds: number): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '0:00';
@@ -48,6 +51,7 @@ function formatAudioBadge(track: LmsTrack | null): string | null {
 
 export const NowPlayingBar: React.FC = () => {
   const {
+    players,
     activePlayer,
     playerStatus,
     interpolatedTime,
@@ -57,9 +61,12 @@ export const NowPlayingBar: React.FC = () => {
     setMute,
     setShuffle,
     setRepeat,
+    setSleepTimer,
     setActiveView,
     queueDrawerOpen,
     setQueueDrawerOpen,
+    groupDrawerOpen,
+    openGroupRooms,
     avrState,
     avrDrawerOpen,
     setAvrDrawerOpen,
@@ -73,6 +80,28 @@ export const NowPlayingBar: React.FC = () => {
   const queueCount = playerStatus?.playlistTracks ?? playerStatus?.queue.length ?? 0;
   const muted = playerStatus?.muted ?? activePlayer?.muted ?? false;
   const serverVolume = playerStatus?.volume ?? activePlayer?.volume ?? 0;
+  const sleepRemainingSec = playerStatus?.sleepRemainingSec ?? 0;
+
+  const [sleepMenuOpen, setSleepMenuOpen] = useState(false);
+  const sleepMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!sleepMenuOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (sleepMenuRef.current && !sleepMenuRef.current.contains(e.target as Node)) {
+        setSleepMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSleepMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [sleepMenuOpen]);
 
   // Album art fallback if URL fails to load
   const [artFailed, setArtFailed] = useState(false);
@@ -126,8 +155,11 @@ export const NowPlayingBar: React.FC = () => {
   }, []);
 
   const displayTime = scrubTime !== null ? scrubTime : Math.min(interpolatedTime, duration || interpolatedTime);
-  const maxDuration = Math.max(1, Math.floor(duration));
-  const clampedDisplayTime = Math.min(maxDuration, Math.max(0, Math.floor(displayTime)));
+  const maxDuration = Math.max(1, duration);
+  const clampedDisplayTime = Math.min(
+    maxDuration,
+    Math.max(0, Math.round(displayTime * 4) / 4),
+  );
 
   const displayVolume = muted ? 0 : (localVolume ?? serverVolume);
   const audioBadge = formatAudioBadge(currentTrack);
@@ -369,7 +401,7 @@ export const NowPlayingBar: React.FC = () => {
             className="studio-slider"
             min={0}
             max={maxDuration}
-            step={1}
+            step={0.25}
             value={clampedDisplayTime}
             disabled={!currentTrack || duration <= 0}
             aria-label="Track playback position"
@@ -394,21 +426,128 @@ export const NowPlayingBar: React.FC = () => {
 
       {/* Right (30%): Active Player + Queue + AVR + Volume */}
       <div className="flex items-center justify-end gap-2 min-w-0">
-        {/* Active Player Quick Badge */}
-        <button
-          type="button"
-          onClick={() => setActiveView('rooms')}
-          title={
-            activePlayer
-              ? `Active player: ${activePlayer.name} — open Rooms & Players`
-              : 'Select an LMS player'
-          }
-          aria-label={`Active player: ${activePlayer?.name ?? 'None'}. Open Rooms and Players`}
-          className="hidden md:flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 max-w-[175px] transition-colors cursor-pointer shrink-0"
-        >
-          <Speaker className="h-3.5 w-3.5 text-[#1ed760] shrink-0" aria-hidden="true" />
-          <span className="truncate">{activePlayer?.name ?? 'No Player'}</span>
-        </button>
+        {/* Active Player Quick Badge + Group Rooms Trigger (Responsive: compact icons below 768px) */}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveView('rooms')}
+            title={
+              activePlayer
+                ? `Active player: ${activePlayer.name} — open Rooms & Players`
+                : 'Select an LMS player'
+            }
+            aria-label={`Active player: ${activePlayer?.name ?? 'None'}. Open Rooms and Players`}
+            className="flex items-center gap-1.5 h-7 px-2 md:px-2.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 max-w-[165px] transition-colors cursor-pointer"
+          >
+            <Speaker className="h-3.5 w-3.5 text-[#1ed760] shrink-0" aria-hidden="true" />
+            <span className="hidden md:inline truncate">{activePlayer?.name ?? 'No Player'}</span>
+          </button>
+
+          {players.length > 0 && (() => {
+            const syncedCount = activePlayer
+              ? Math.max(0, getSyncedMemberIds(players, activePlayer.id).size - 1)
+              : 0;
+            return (
+              <button
+                type="button"
+                onClick={() => openGroupRooms(activePlayer?.id)}
+                aria-expanded={groupDrawerOpen}
+                aria-label={
+                  syncedCount > 0
+                    ? `Group Rooms (${syncedCount + 1} rooms synced)`
+                    : 'Group Rooms'
+                }
+                title={
+                  syncedCount > 0
+                    ? `Group Rooms (${syncedCount + 1} synced)`
+                    : 'Group Rooms (Multi-Room Sync)'
+                }
+                className={`h-7 px-2 rounded-full flex items-center gap-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  groupDrawerOpen || syncedCount > 0
+                    ? 'bg-[#1db954]/20 text-[#1ed760] border border-[#1db954]/40 hover:bg-[#1db954]/30'
+                    : 'bg-white/[0.05] text-zinc-300 border border-white/[0.08] hover:bg-white/[0.1] hover:text-white'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {syncedCount > 0 && (
+                  <span className="font-mono text-[11px] tabular-nums">+{syncedCount}</span>
+                )}
+              </button>
+            );
+          })()}
+        </div>
+
+        {/* Sleep Timer Popover */}
+        <div ref={sleepMenuRef} className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => setSleepMenuOpen((prev) => !prev)}
+            aria-expanded={sleepMenuOpen}
+            aria-haspopup="menu"
+            aria-label={
+              sleepRemainingSec > 0
+                ? `Sleep timer active: ${Math.ceil(sleepRemainingSec / 60)} minutes remaining`
+                : 'Set sleep timer'
+            }
+            title={
+              sleepRemainingSec > 0
+                ? `Sleep Timer: ${Math.ceil(sleepRemainingSec / 60)}m remaining`
+                : 'Sleep Timer'
+            }
+            className={`h-8 px-2 rounded-lg flex items-center gap-1 text-xs transition-colors cursor-pointer ${
+              sleepRemainingSec > 0
+                ? 'bg-[#1db954]/20 text-[#1ed760] border border-[#1db954]/40'
+                : 'text-zinc-400 hover:text-white hover:bg-white/[0.06] border border-transparent'
+            }`}
+          >
+            <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+            {sleepRemainingSec > 0 && (
+              <span className="font-mono text-[10px] tabular-nums">
+                {Math.max(1, Math.ceil(sleepRemainingSec / 60))}m
+              </span>
+            )}
+          </button>
+
+          {sleepMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Sleep timer presets"
+              className="absolute bottom-10 right-0 z-50 w-44 rounded-xl border border-white/[0.12] bg-[#18181c]/95 p-1.5 shadow-2xl shadow-black/75 backdrop-blur-xl"
+            >
+              <div className="border-b border-white/[0.08] px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                Sleep Timer
+              </div>
+              {[
+                { label: 'Off', seconds: 0 },
+                { label: '15 minutes', seconds: 15 * 60 },
+                { label: '30 minutes', seconds: 30 * 60 },
+                { label: '45 minutes', seconds: 45 * 60 },
+                { label: '60 minutes', seconds: 60 * 60 },
+                { label: '90 minutes', seconds: 90 * 60 },
+              ].map((opt) => (
+                <button
+                  key={opt.seconds}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSleepMenuOpen(false);
+                    void setSleepTimer(opt.seconds);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-white/[0.1] hover:text-white cursor-pointer ${
+                    opt.seconds === 0 && sleepRemainingSec === 0
+                      ? 'font-semibold text-[#1ed760]'
+                      : 'text-zinc-200'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  {opt.seconds === 0 && sleepRemainingSec > 0 ? (
+                    <span className="text-[10px] text-rose-400">Cancel</span>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* Queue Drawer Toggle */}
         <button
